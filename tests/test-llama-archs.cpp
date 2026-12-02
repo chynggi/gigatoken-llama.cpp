@@ -383,6 +383,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
 
     ms.add_kv(LLM_KV_USE_PARALLEL_RESIDUAL,   false);
+    if (arch == LLM_ARCH_GPTNEOX) {
+        ms.add_kv(LLM_KV_HIDDEN_ACT, "relu");
+    }
     ms.add_kv(LLM_KV_LOGIT_SCALE,             1.0f);
     ms.add_kv(LLM_KV_TIME_MIX_EXTRA_DIM,      uint32_t(64));
     ms.add_kv(LLM_KV_TIME_DECAY_EXTRA_DIM,    uint32_t(128));

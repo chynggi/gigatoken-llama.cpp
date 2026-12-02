@@ -214,6 +214,15 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, std::vector<float>(
             hparams.swiglu_clamp_shexp.begin(), hparams.swiglu_clamp_shexp.begin() + hparams.n_layer_all));
     add_kv(LLM_KV_USE_PARALLEL_RESIDUAL,             hparams.use_par_res);
+    if (model->arch == LLM_ARCH_GPTNEOX) {
+        switch (hparams.llm_ffn_op) {
+            case LLM_FFN_GELU_ERF: add_kv(LLM_KV_HIDDEN_ACT, "gelu");              break;
+            case LLM_FFN_GELU:     add_kv(LLM_KV_HIDDEN_ACT, "gelu_pytorch_tanh"); break;
+            case LLM_FFN_SILU:     add_kv(LLM_KV_HIDDEN_ACT, "silu");              break;
+            case LLM_FFN_RELU:     add_kv(LLM_KV_HIDDEN_ACT, "relu");              break;
+            default: GGML_ABORT("unsupported GPT-NeoX hidden activation");
+        }
+    }
     // add_kv(LLM_KV_TENSOR_DATA_LAYOUT,                ???);
     add_kv(LLM_KV_EXPERT_COUNT,                      hparams.n_expert);
     add_kv(LLM_KV_EXPERT_USED_COUNT,                 hparams.n_expert_used());

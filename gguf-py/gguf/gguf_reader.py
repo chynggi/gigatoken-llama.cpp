@@ -134,7 +134,7 @@ class GGUFReader:
         GGUFValueType.BOOL:    np.bool_,
     }
 
-    def __init__(self, path: os.PathLike[str] | str, mode: Literal['r', 'r+', 'c'] = 'r'):
+    def __init__(self, path: os.PathLike[str] | str, mode: Literal['r', 'r+', 'c'] = 'r', *, skip_tensor_data: bool = False):
         self.data = np.memmap(path, mode = mode)
         offs = 0
 
@@ -178,7 +178,7 @@ class GGUFReader:
         offs = self._build_fields(offs, kv_count)
 
         # Build Tensor Info Fields
-        offs, tensors_fields = self._build_tensor_info(offs, tensor_count)
+        offs, self.tensor_fields = self._build_tensor_info(offs, tensor_count)
         new_align = self.fields.get('general.alignment')
         if new_align is not None:
             if new_align.types != [GGUFValueType.UINT32]:
@@ -193,7 +193,8 @@ class GGUFReader:
         if padding != 0:
             offs += int(self.alignment - padding)
         self.data_offset = offs
-        self._build_tensors(offs, tensors_fields)
+        if not skip_tensor_data:
+            self._build_tensors(offs, self.tensor_fields)
 
     _DT = TypeVar('_DT', bound = npt.DTypeLike)
 
@@ -283,8 +284,12 @@ class GGUFReader:
         # Get Tensor Dimensions Count
         n_dims = self._get(offs, np.uint32)
         offs += int(n_dims.nbytes)
+        if not n_dims.size:
+            raise ValueError('Truncated GGUF tensor directory')
         if n_dims[0] > GGML_MAX_DIMS:
             raise ValueError(f'Tensor dimensions count {n_dims[0]} exceeds GGML_MAX_DIMS ({GGML_MAX_DIMS})')
+        if offs + 8 * int(n_dims[0]) + 12 > self.data.nbytes:
+            raise ValueError('Truncated GGUF tensor directory')
 
         # Get Tensor Dimension Array
         dims = self._get(offs, np.uint64, n_dims[0])
@@ -335,22 +340,21 @@ class GGUFReader:
 
     def _build_tensor_info(self, offs: int, count: int) -> tuple[int, list[ReaderField]]:
         tensor_fields = []
+        tensor_names = set()
         for _ in range(count):
             field = self._get_tensor_info_field(offs)
+            if field.name in tensor_names:
+                raise ValueError(f'Found duplicated tensor with name {field.name}')
+            tensor_names.add(field.name)
             offs += sum(int(part.nbytes) for part in field.parts)
             tensor_fields.append(field)
         return offs, tensor_fields
 
     def _build_tensors(self, start_offs: int, fields: list[ReaderField]) -> None:
         tensors = []
-        tensor_names = set() # keep track of name to prevent duplicated tensors
         for field in fields:
-            _name_len, name_data, _n_dims, dims, raw_dtype, offset_tensor = field.parts
-            # check if there's any tensor having same name already in the list
-            tensor_name = str(bytes(name_data), encoding = 'utf-8')
-            if tensor_name in tensor_names:
-                raise ValueError(f'Found duplicated tensor with name {tensor_name}')
-            tensor_names.add(tensor_name)
+            _name_len, _name_data, _n_dims, dims, raw_dtype, offset_tensor = field.parts
+            tensor_name = field.name
             ggml_type = GGMLQuantizationType(raw_dtype[0])
             # use Python ints: np.prod on uint64 wraps silently on overflow
             n_elems = 1

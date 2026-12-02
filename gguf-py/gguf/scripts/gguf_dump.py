@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import argparse
+import json
 import os
 import re
 import sys
@@ -67,7 +68,6 @@ def dump_metadata(reader: GGUFReader, args: argparse.Namespace) -> None:
 
 
 def dump_metadata_json(reader: GGUFReader, args: argparse.Namespace) -> None:
-    import json
     host_endian, file_endian = get_file_host_endian(reader)
     metadata: dict[str, Any] = {}
     tensors: dict[str, Any] = {}
@@ -100,6 +100,20 @@ def dump_metadata_json(reader: GGUFReader, args: argparse.Namespace) -> None:
                 "offset": tensor.field.offset,
             }
     json.dump(result, sys.stdout)
+
+
+def dump_tensor_directory(reader: GGUFReader, as_json: bool) -> None:
+    entries = []
+    for field in reader.tensor_fields:
+        _, _, _, dims, raw_type, offset = field.parts
+        type_id = int(raw_type[0])
+        data_offset = reader.data_offset + int(offset[0])
+        if as_json:
+            entries.append({"name": field.name, "shape": dims.tolist(), "type_id": type_id, "data_offset": data_offset})
+        else:
+            print(f'{field.name}\t{dims.tolist()}\t{type_id:#010x}\t{data_offset}')  # noqa: NP100
+    if as_json:
+        json.dump(entries, sys.stdout)
 
 
 def markdown_table_with_alignment_support(header_map: list[dict[str, str]], data: list[dict[str, Any]]):
@@ -444,7 +458,9 @@ def dump_markdown_metadata(reader: GGUFReader, args: argparse.Namespace) -> None
 def main() -> None:
     parser = argparse.ArgumentParser(description="Dump GGUF file metadata")
     parser.add_argument("model",           type=str,            help="GGUF format model filename")
-    parser.add_argument("--no-tensors", action="store_true", help="Don't dump tensor metadata")
+    tensor_mode = parser.add_mutually_exclusive_group()
+    tensor_mode.add_argument("--no-tensors", action="store_true", help="Only dump file metadata")
+    tensor_mode.add_argument("--tensor-directory", action="store_true", help="List tensor names, GGML dimensions, raw type IDs and absolute data offsets without reading weights")
     parser.add_argument("--json",       action="store_true", help="Produce JSON output")
     parser.add_argument("--json-array", action="store_true", help="Include full array values in JSON output (long)")
     parser.add_argument("--data-offset",    action="store_true", help="Start of data offset")
@@ -453,15 +469,21 @@ def main() -> None:
     parser.add_argument("--verbose",    action="store_true", help="increase output verbosity")
 
     args = parser.parse_args(None if len(sys.argv) > 1 else ["--help"])
+    if args.tensor_directory and (args.markdown or args.data_offset or args.data_alignment):
+        parser.error("--tensor-directory supports text or --json output")
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
 
     if not args.json and not args.markdown and not args.data_offset and not args.data_alignment:
         logger.info(f'* Loading: {args.model}')
 
-    reader = GGUFReader(args.model, 'r')
+    offset_only = (args.data_offset or args.data_alignment) and not (args.json or args.markdown)
+    skip_tensor_data = args.no_tensors or args.tensor_directory or offset_only
+    reader = GGUFReader(args.model, 'r', skip_tensor_data=skip_tensor_data)
 
-    if args.json:
+    if args.tensor_directory:
+        dump_tensor_directory(reader, args.json)
+    elif args.json:
         dump_metadata_json(reader, args)
     elif args.markdown:
         dump_markdown_metadata(reader, args)

@@ -12,6 +12,21 @@ Key features:
 - Concurrent cache hierarchies for long-tailed pretoken distributions
 - Support for all commonly used BPE tokenizers (GPT-2, Llama 3, Qwen, DeepSeek, etc.)
 
+## BasinKV (OasisKV) Integration
+
+This fork integrates [BasinKV](https://github.com/zellige-ai/basinkv) (Apache-2.0, by [Zellige](https://zellige.ai)), a bounded-VRAM sparse KV-cache offloading runtime for CUDA, ROCm/HIP, and Apple Metal that keeps a fixed-size GPU hot KV slab per full-attention layer and offloads the full KV history to pinned host RAM or NVMe while running unmodified FlashAttention kernels and CUDA graphs (`--oasiskv`).
+
+Key features:
+- Bounded GPU hot-slab (`--oasiskv-resident`, default 2048 tokens) with asynchronous lookahead prefetching
+- Compressed GPU block indexes: Shrunk-Box Quest INT8 (`--oasiskv-index quest`) and WHT-rotated SphereIndex INT4 (`--oasiskv-index sphere`)
+- Compressed pinned host KV tiers (`--oasiskv-kv-quant int8` / `wht_int4`) and persistent RAM/NVMe prompt caches (`OKVS1`)
+- Support for hybrid recurrent/SWA/Shared-KV architectures, multi-slot serving (`-np`), and sparse speculative/MTP verification
+
+References & attribution:
+- **BasinKV** (implementation & technical paper): Zellige, *BasinKV: Bounded-VRAM Long-Context Serving in SGLang, llama.cpp, and vLLM*, [technical paper](https://zellige.ai/research/basinkv), [GitHub](https://github.com/zellige-ai/basinkv) (Apache-2.0).
+- **OasisKV** (foundational architecture): C. Xiao, S. Cho, J. We, Z. Niu, J. Cheng, Y. Zhao, Y. Kwon, Y. Xiong, R. Ma, J. Liu. *OasisKV: Scaling in-decode KV cache beyond HBM with lookahead sparse prefetching*. [arXiv:2608.08097](https://arxiv.org/abs/2608.08097), 2026.
+- **Quest** (query-aware page scoring): J. Tang et al. *Quest: Query-aware sparsity for efficient long-context LLM inference*. ICML (PMLR 235), 2024.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">

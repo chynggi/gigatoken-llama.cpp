@@ -685,11 +685,8 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 4, type_K, type_V>(ctx, dst, top_k_mask);
             return;
         case 2:
-            if constexpr (DKQ <= 256) {
-                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 2, type_K, type_V>(ctx, dst, top_k_mask);
-                return;
-            }
-            break;
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 2, type_K, type_V>(ctx, dst, top_k_mask);
+            return;
         case 1:
             if constexpr (DKQ <= 256) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1, type_K, type_V>(ctx, dst, top_k_mask);

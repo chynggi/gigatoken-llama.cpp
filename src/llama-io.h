@@ -17,6 +17,9 @@ public:
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
+    // true for size-counting dummy writers (no payload bytes are read from src)
+    virtual bool is_dummy() const { return false; }
+
     void write_string(const std::string & str);
 };
 

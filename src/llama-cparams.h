@@ -7,6 +7,16 @@
 
 #define LLAMA_MAX_SEQ 256
 
+struct llama_oasiskv_params {
+    bool    enabled         = false;
+    int32_t resident_tokens = 2048;
+    int32_t transfer_cap    = 4;
+    float   quest_alpha     = -1.0f; // < 0: auto (0.25 for D >= 256, 1.0 for D < 256)
+    int32_t index_mode      = 0;     // 0 = quest (INT8), 1 = sphere (INT4 WHT)
+    int32_t host_quant      = 0;     // 0 = int8, 1 = wht_int4
+    float   sphere_beta     = 0.10f; // SphereIndex radius weight beta >= 0
+};
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -79,4 +89,6 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    llama_oasiskv_params oasiskv;
 };

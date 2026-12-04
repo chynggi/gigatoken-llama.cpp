@@ -613,6 +613,26 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 
+    // OasisKV sparse GPU hot-slab + pinned host KV cache offload (default: disabled)
+    enum oasiskv_cache_mode_e {
+        OASISKV_CACHE_MODE_OFF   = 0,
+        OASISKV_CACHE_MODE_RAM   = 1,
+        OASISKV_CACHE_MODE_NVME  = 2,
+        OASISKV_CACHE_MODE_MIXED = 3,
+    };
+
+    bool                 oasiskv               = false;
+    int32_t              oasiskv_resident      = 2048;
+    int32_t              oasiskv_cap           = 4;
+    float                oasiskv_alpha         = -1.0f;
+    int32_t              oasiskv_index         = LLAMA_OASISKV_INDEX_QUEST_INT8;
+    int32_t              oasiskv_kv_quant      = LLAMA_OASISKV_HOST_QUANT_INT8;
+    float                oasiskv_beta          = 0.10f;
+    oasiskv_cache_mode_e oasiskv_cache_mode    = OASISKV_CACHE_MODE_OFF;
+    std::string          oasiskv_cache_dir     = "";
+    int32_t              oasiskv_cache_ram_mb  = 4096;
+    int32_t              oasiskv_cache_nvme_mb = 65536;
+
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-cparams.h"
 #include "llama-graph.h"
 
 #include <map>
@@ -29,6 +30,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // OasisKV sparse hot-slab + pinned host INT8 KV offload
+    llama_oasiskv_params oasiskv;
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -131,6 +135,7 @@ struct llama_memory_i {
 
     // getters
     virtual bool get_can_shift() const = 0;
+    virtual bool is_oasiskv_active() const { return false; }
 
     //
     // ops

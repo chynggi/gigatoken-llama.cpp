@@ -313,9 +313,37 @@ llama_context::llama_context(
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
+    cparams.oasiskv.enabled         = params.oasiskv;
+    cparams.oasiskv.resident_tokens = params.oasiskv_resident >= 0 ? params.oasiskv_resident : 2048;
+    cparams.oasiskv.transfer_cap    = params.oasiskv_cap >= 0 ? params.oasiskv_cap : 4;
+    cparams.oasiskv.quest_alpha     = params.oasiskv_alpha;
+    cparams.oasiskv.index_mode      = params.oasiskv_index;
+    cparams.oasiskv.host_quant      = params.oasiskv_kv_quant;
+    cparams.oasiskv.sphere_beta     = params.oasiskv_beta;
+
+    if (cparams.oasiskv.enabled) {
+        if (!cparams.offload_kqv) {
+            throw std::runtime_error("OasisKV (--oasiskv) requires GPU KV offload (do not pass --no-kv-offload)");
+        }
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            throw std::runtime_error("OasisKV (--oasiskv) does not support MTP / speculative draft contexts");
+        }
+        if (params.ctx_other != nullptr) {
+            throw std::runtime_error("OasisKV (--oasiskv) does not support shared/assistant KV contexts (ctx_other != nullptr)");
+        }
+        if (!cparams.flash_attn) {
+            LLAMA_LOG_WARN("%s: OasisKV requires Flash Attention; overriding --flash-attn to enabled\n", __func__);
+        }
+        cparams.flash_attn = true;
+        cparams.auto_fa    = false;
+    }
+
     // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
     // the probe disables it when the layers and the shared KV are on different devices, which breaks a quantized V cache
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        if (cparams.ctx_other && cparams.ctx_other->get_cparams().oasiskv.enabled) {
+            throw std::runtime_error("Gemma4Assistant shares KV buffers with the target context and is not supported when --oasiskv is enabled on the target");
+        }
         const bool flash_attn_other = cparams.ctx_other->get_cparams().flash_attn;
         if (!cparams.auto_fa && cparams.flash_attn != flash_attn_other) {
             LLAMA_LOG_WARN("%s: flash_attn = %d does not match the context the KV cache is shared with, using %d\n",
@@ -384,7 +412,10 @@ llama_context::llama_context(
         cparams.fused_kv_rows = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
-        if (!LLAMA_KV_ROWS_DISABLE) {
+        if (cparams.oasiskv.enabled) {
+            // OasisKV uses per-head sparse masks (mask->ne[2] == H_q), incompatible with kv_rows compaction
+            cparams.auto_fkvr = false;
+        } else if (!LLAMA_KV_ROWS_DISABLE) {
             cparams.auto_fkvr = cparams.kv_unified;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
@@ -547,9 +578,15 @@ llama_context::llama_context(
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
+            /*.oasiskv   =*/ cparams.oasiskv,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        if (cparams.oasiskv.enabled && (!memory || !memory->is_oasiskv_active())) {
+            LLAMA_LOG_ERROR("%s: --oasiskv was requested, but this model's memory architecture (e.g., MLA, DSA, or recurrent-only) is not supported by OasisKV\n", __func__);
+            throw std::runtime_error("OasisKV (--oasiskv) is not supported for this model's memory architecture");
+        }
     }
 
     // init backends
@@ -3484,6 +3521,8 @@ class llama_io_write_dummy : public llama_io_write_i {
 public:
     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
 
+    bool is_dummy() const override { return true; }
+
     void write(const void * /* src */, size_t size) override {
         size_written += size;
     }
@@ -4668,6 +4707,13 @@ llama_context_params llama_context_default_params() {
         /*.expert_hyst                 =*/ 1.3f,
         /*.expert_dwell                =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.oasiskv                     =*/ false,
+        /*.oasiskv_resident            =*/ 2048,
+        /*.oasiskv_cap                 =*/ 4,
+        /*.oasiskv_alpha               =*/ -1.0f,
+        /*.oasiskv_index               =*/ LLAMA_OASISKV_INDEX_QUEST_INT8,
+        /*.oasiskv_kv_quant            =*/ LLAMA_OASISKV_HOST_QUANT_INT8,
+        /*.oasiskv_beta                =*/ 0.10f,
     };
 
     return result;

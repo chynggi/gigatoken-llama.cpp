@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-kv-cache-iswa.h"
 
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
@@ -221,8 +222,12 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     const bool needs_unmasked_nextn =
         cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
 
-    // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
+    // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer.
+    // When OasisKV is active on the global KV cache, keep full n_tokens rows during prefill so shared global
+    // attention layers share the same causal mask and chunk sizing as owning global layers (decode n_tokens == 1 is unaffected).
+    const bool oasis_base = inp_attn->mctx && inp_attn->mctx->get_base() && inp_attn->mctx->get_base()->is_oasis_enabled();
     bool prune_shared = !needs_unmasked_nextn &&
+                        !oasis_base &&
                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
                         !cparams.embeddings;
     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {

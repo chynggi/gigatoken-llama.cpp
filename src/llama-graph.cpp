@@ -771,7 +771,9 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
-    // the idxs are left unallocated when the KV cache is bypassed during training
+    mctx->set_oasis_step(ubatch, cparams.causal_attn);
+
+    // the idxs are left unallocated when the KV cache is bypassed during training or OasisKV
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->set_input_k_idxs(self_k_idxs, ubatch);
     }
@@ -780,7 +782,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
-    // (e.g. DFlash's KV-injection pass)
+    // (e.g. DFlash's KV-injection pass) or when OasisKV supplies per-layer masks
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
@@ -790,6 +792,10 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
 
     this->mctx = mctx;
+
+    if (mctx->is_oasis_enabled() && !mctx->can_reuse_oasis_graph(params.ubatch)) {
+        return false;
+    }
 
     bool res = true;
 
@@ -908,7 +914,9 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
 }
 
 void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
-    // base tensors may not be allocated if there are no non-SWA attention layers
+    mctx->get_base()->set_oasis_step(ubatch, cparams.causal_attn);
+
+    // base tensors may not be allocated if there are no non-SWA attention layers (or when OasisKV bypasses them)
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
         if (self_v_idxs) {
@@ -917,7 +925,9 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+        mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -935,10 +945,14 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     this->mctx = mctx;
 
+    if (mctx->get_base()->is_oasis_enabled() && !mctx->get_base()->can_reuse_oasis_graph(params.ubatch)) {
+        return false;
+    }
+
     bool res = true;
 
-    // base tensors may not be allocated if there are no non-SWA attention layers
-    if (self_k_idxs && self_k_idxs->buffer) {
+    // base tensors may not be allocated if there are no non-SWA attention layers (or when OasisKV bypasses them)
+    if (self_k_idxs && (self_k_idxs->buffer || mctx->get_base()->is_oasis_enabled())) {
         res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
       //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
@@ -1337,11 +1351,19 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    mctx->get_attn()->set_oasis_step(ubatch, cparams.causal_attn);
 
-    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
-    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
+        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
+
+    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA or OasisKV)
+    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
+        mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1362,6 +1384,10 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx);
 
     this->mctx = mctx;
+
+    if (mctx->get_attn()->is_oasis_enabled() && !mctx->get_attn()->can_reuse_oasis_graph(params.ubatch)) {
+        return false;
+    }
 
     bool res = true;
 
@@ -1432,7 +1458,9 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
 
-    // base tensors may not be allocated if there are no non-SWA attention layers
+    attn_ctx->get_base()->set_oasis_step(ubatch, cparams.causal_attn);
+
+    // base tensors may not be allocated if there are no non-SWA attention layers (or when OasisKV bypasses them)
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
         attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
@@ -1472,12 +1500,16 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     this->mctx = mctx;
 
-    bool res = true;
-
     const auto * attn_ctx = mctx->get_attn();
 
-    // base tensors may not be allocated if there are no non-SWA attention layers
-    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+    if (attn_ctx->get_base()->is_oasis_enabled() && !attn_ctx->get_base()->can_reuse_oasis_graph(params.ubatch)) {
+        return false;
+    }
+
+    bool res = true;
+
+    // base tensors may not be allocated if there are no non-SWA attention layers (or when OasisKV bypasses them)
+    if (inp_attn->self_k_idxs && (inp_attn->self_k_idxs->buffer || attn_ctx->get_base()->is_oasis_enabled())) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
       //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
@@ -1506,7 +1538,9 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
 
-    // base tensors may not be allocated if there are no non-SWA attention layers
+    attn_ctx->get_base()->set_oasis_step(ubatch, cparams.causal_attn);
+
+    // base tensors may not be allocated if there are no non-SWA attention layers (or when OasisKV bypasses them)
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
         attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
@@ -1516,7 +1550,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos->buffer) {
+    if (self_rel_pos && self_rel_pos->buffer && !attn_ctx->get_base()->is_oasis_enabled()) {
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
@@ -1530,7 +1564,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos_swa->buffer) {
+    if (self_rel_pos_swa && self_rel_pos_swa->buffer) {
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
     }
 
@@ -1554,14 +1588,18 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     this->mctx = mctx;
 
-    bool res = true;
-
     const auto * attn_ctx = mctx->get_attn();
+
+    if (attn_ctx->get_base()->is_oasis_enabled() && !attn_ctx->get_base()->can_reuse_oasis_graph(params.ubatch)) {
+        return false;
+    }
+
+    bool res = true;
 
     // the masks are always dense, see build_inp_mem_hybrid_iswa_rel()
 
-    // base tensors may not be allocated if there are no non-SWA attention layers
-    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+    // base tensors may not be allocated if there are no non-SWA attention layers (or when OasisKV bypasses them)
+    if (inp_attn->self_k_idxs && (inp_attn->self_k_idxs->buffer || attn_ctx->get_base()->is_oasis_enabled())) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
     }
 
@@ -3603,6 +3641,165 @@ static void build_attn_scale_kv_inputs(
     }
 }
 
+static ggml_tensor * build_attn_scale_kv_output(
+        ggml_context * ctx,
+        const llama_kv_cache_context * mctx,
+        ggml_tensor * cur,
+        int32_t il) {
+    if (ggml_tensor * scale = mctx->get_v_scale(il)) {
+        // P*(V/s)*s = P*V.
+        cur = ggml_mul(ctx, cur, scale);
+    }
+
+    return cur;
+}
+
+// Shared OasisKV full-attention graph builder for both dense/hybrid and ISWA/hybrid-ISWA paths.
+static ggml_tensor * build_attn_oasis_impl(
+        const llm_graph_context & gctx,
+        const llama_kv_cache_context * mctx_cur,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * kq_b,
+        ggml_tensor * sinks,
+        ggml_tensor * v_rot,
+            float     kq_scale,
+            int       il,
+        ggml_tensor * bias_table = nullptr) {
+    ggml_context * ctx0 = gctx.ctx0;
+    ggml_cgraph  * gf   = gctx.gf;
+
+    const auto & hparams  = gctx.hparams;
+    const auto & cparams  = gctx.cparams;
+    const auto & ubatch   = gctx.ubatch;
+    const int64_t n_tokens = gctx.n_tokens;
+
+    const bool is_shared_kv = mctx_cur->is_oasis_shared_layer(il);
+    GGML_ASSERT(kq_b == nullptr && "OasisKV does not support dense KQ bias");
+    GGML_ASSERT(cparams.flash_attn && "OasisKV requires Flash Attention");
+    if (is_shared_kv) {
+        GGML_ASSERT(k_cur == nullptr && v_cur == nullptr && "OasisKV shared-KV layer expects null K/V tensors");
+    } else {
+        GGML_ASSERT(k_cur != nullptr && v_cur != nullptr && "OasisKV requires non-null K/V tensors");
+    }
+
+    // Ensure contiguous F32 inputs for OasisKV GPU kernels
+    if (!ggml_is_contiguous(q_cur)) {
+        q_cur = ggml_cont(ctx0, q_cur);
+    }
+    ggml_build_forward_expand(gf, q_cur);
+    if (!is_shared_kv) {
+        if (!ggml_is_contiguous(k_cur)) {
+            k_cur = ggml_cont(ctx0, k_cur);
+        }
+        if (!ggml_is_contiguous(v_cur)) {
+            v_cur = ggml_cont(ctx0, v_cur);
+        }
+        ggml_build_forward_expand(gf, v_cur);
+        ggml_build_forward_expand(gf, k_cur);
+    }
+
+    const bool is_decode_batch = mctx_cur->is_oasis_decode_ubatch(ubatch);
+    const bool is_verify_batch = !is_decode_batch && !cparams.embeddings &&
+                                 mctx_cur->is_oasis_verify_ubatch(ubatch);
+    mctx_cur->record_oasis_graph(ubatch, is_decode_batch);
+
+    ggml_tensor * q_fa = nullptr;
+    if (is_decode_batch && n_tokens > 1) {
+        // Batched multi-slot decode: [D, H_q, B_dec, 1] -> [D, H_q, 1, B_dec] -> [D, 1, H_q, B_dec]
+        q_fa = ggml_permute(ctx0, ggml_reshape_4d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], 1, n_tokens), 0, 2, 1, 3);
+    } else if (is_verify_batch) {
+        // Sparse MTP / speculative target-verify: [D, H_q, B_seq * K, 1] -> [D, H_q, K, B_seq] -> [D, K, H_q, B_seq]
+        const int64_t b_seq = (int64_t) ubatch.n_seqs_unq;
+        const int64_t k_tok = n_tokens / b_seq;
+        q_fa = ggml_permute(ctx0, ggml_reshape_4d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], k_tok, b_seq), 0, 2, 1, 3);
+    } else {
+        q_fa = ggml_permute(ctx0, q_cur, 0, 2, 1, 3); // [D, n_tokens, H_q, 1]
+    }
+    ggml_tensor * k_fa       = nullptr;
+    ggml_tensor * v_fa       = nullptr;
+    ggml_tensor * mask_fa    = nullptr;
+    ggml_tensor * rel_pos_fa = nullptr;
+
+    if (is_decode_batch) {
+        // Single-slot or batched multi-slot decode path: wait + append + mask/rel_pos refresh in-place, zero-copy (or 1-layer gather) hot slab FA
+        mctx_cur->build_oasis_decode_append(
+                ctx0, il, ubatch, q_cur, k_cur, v_cur,
+                &k_fa, &v_fa, &mask_fa, bias_table ? &rel_pos_fa : nullptr);
+        if (bias_table) {
+            GGML_ASSERT(rel_pos_fa != nullptr && "OasisKV hot_rel_pos must be allocated when indexed bias_table is used");
+        }
+    } else if (is_verify_batch) {
+        // O(1)-VRAM sparse MTP / speculative verify: assemble [hot_kv (W*B), k_cur/v_cur (K), pad] + causal verify mask
+        mctx_cur->build_oasis_verify_prepare(
+                ctx0, il, ubatch, q_cur, k_cur, v_cur,
+                &k_fa, &v_fa, &mask_fa, bias_table ? &rel_pos_fa : nullptr);
+        if (bias_table) {
+            GGML_ASSERT(rel_pos_fa != nullptr && "OasisKV verify_rel_pos must be allocated when indexed bias_table is used");
+        }
+    } else {
+        // Exact chunked prompt prefill path: materialize full prefix from host INT8/WHT-INT4 + open tail + cur_kv
+        // into the pool's shared 1-layer GPU scratch, paired with a shared ne[2]=1 causal FP16 mask.
+        const int64_t start_pos    = (ubatch.pos && ubatch.n_tokens > 0) ? ubatch.pos[0] : 0;
+        const int64_t total_kv_len = GGML_PAD(start_pos + n_tokens, 256);
+
+        mctx_cur->build_oasis_prefill_materialize(ctx0, il, q_cur, k_cur, v_cur, total_kv_len, &k_fa, &v_fa);
+        mask_fa = mctx_cur->build_oasis_prefill_mask(ctx0, il, k_fa, n_tokens, total_kv_len);
+        if (bias_table) {
+            rel_pos_fa = mctx_cur->build_oasis_prefill_rel_pos(ctx0, il, k_fa, n_tokens, total_kv_len);
+        }
+    }
+
+    ggml_tensor * cur = ggml_flash_attn_ext(
+            ctx0, q_fa, k_fa, v_fa, mask_fa,
+            kq_scale, hparams.f_max_alibi_bias,
+            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+    gctx.res->add_fused_node({ LLM_FUSED_OP_FLASH_ATTN, cur, il });
+
+    ggml_flash_attn_ext_add_sinks(cur, sinks);
+    ggml_flash_attn_ext_set_n_kv_max(cur, 0);
+    ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+    if (bias_table) {
+        if (!ggml_is_contiguous(bias_table)) {
+            bias_table = ggml_cont(ctx0, bias_table);
+        }
+        ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, rel_pos_fa);
+    }
+
+    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+
+    if (is_decode_batch) {
+        cur = mctx_cur->build_oasis_decode_lookahead(ctx0, il, cur, q_cur);
+    } else if (is_verify_batch) {
+        cur = mctx_cur->build_oasis_verify_commit(ctx0, il, cur, q_cur, k_cur, v_cur);
+    } else {
+        cur = mctx_cur->build_oasis_prefill_commit(ctx0, il, cur, q_cur, k_cur, v_cur);
+    }
+
+    ggml_build_forward_expand(gf, cur);
+
+    cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
+    gctx.cb(cur, "kqv_out", il);
+
+    if (v_rot) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+    }
+
+    if (wo) {
+        cur = gctx.build_lora_mm(wo, cur);
+    }
+
+    if (wo_b) {
+        cur = ggml_add(ctx0, cur, wo_b);
+    }
+
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -3629,6 +3826,12 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto * mctx_cur = inp->mctx;
 
     build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
+
+    if (!cparams.training && mctx_cur->is_oasis_layer(il)) {
+        return build_attn_oasis_impl(
+                *this, mctx_cur, wo, wo_b,
+                q_cur, k_cur, v_cur, kq_b, sinks, inp->self_v_rot[il], kq_scale, il);
+    }
 
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
@@ -3915,6 +4118,15 @@ static ggml_tensor * build_attn_iswa_impl(
     const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
 
     build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
+
+    if (!cparams.training && mctx_cur->is_oasis_layer(il)) {
+        GGML_ASSERT(v_mla == nullptr && "OasisKV does not support MLA");
+        ggml_tensor * kq_b       = bias_idxs ? nullptr : bias;
+        ggml_tensor * bias_table = bias_idxs ? bias    : nullptr;
+        return build_attn_oasis_impl(
+                gctx, mctx_cur, wo, wo_b,
+                q_cur, k_cur, v_cur, kq_b, sinks, v_rot, kq_scale, il, bias_table);
+    }
 
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced

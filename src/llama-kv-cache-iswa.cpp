@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <stdexcept>
 
 //
 // llama_kv_cache_iswa
@@ -26,9 +27,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) :
+    const  layer_share_cb & share,
+    const llama_oasiskv_params & oasiskv) :
     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
-            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
+            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, oasiskv) {
 }
 
 llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -47,7 +49,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) : unified(unified) {
+    const  layer_share_cb & share,
+    const llama_oasiskv_params & oasiskv) : unified(unified) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -95,7 +98,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share,
+            "", false, oasiskv);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
@@ -111,6 +115,25 @@ void llama_kv_cache_iswa::clear(bool data) {
 }
 
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (kv_base->is_oasis_enabled()) {
+        // Preflight OasisKV legality before mutating either cache so a rejected
+        // mid-sequence hole removal never touches kv_swa.
+        if (!kv_base->can_oasis_seq_rm(seq_id, p0, p1)) {
+            return false;
+        }
+        if (!kv_base->seq_rm(seq_id, p0, p1)) {
+            // Backend failure during base mutation: kv_base invalidated affected slot(s),
+            // so invalidate matching kv_swa state as well to avoid stale positions.
+            if (seq_id < 0) {
+                kv_swa->clear(true);
+            } else {
+                kv_swa->seq_rm(seq_id, -1, -1);
+            }
+            return false;
+        }
+        return kv_swa->seq_rm(seq_id, p0, p1);
+    }
+
     bool res = true;
 
     res = res & kv_base->seq_rm(seq_id, p0, p1);
@@ -120,6 +143,14 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
 }
 
 void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (!unified && kv_base->is_oasis_enabled() && seq_id_src != seq_id_dst) {
+        // Preflight kv_swa's non-unified full-buffer constraint before mutating kv_base.
+        const int swa_sz = (int) kv_swa->get_size();
+        const bool swa_partial = (p0 > 0 && p0 + 1 < swa_sz) || (p1 > 0 && p1 + 1 < swa_sz);
+        if (swa_partial) {
+            throw std::runtime_error("non-unified ISWA seq_cp() only supports full KV buffer copies");
+        }
+    }
     kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
@@ -157,6 +188,29 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    if (kv_base && kv_base->is_oasis_enabled()) {
+        kv_base->set_oasis_batch_allow_verify(!embd_all);
+        if (kv_base->get_n_seq_max() > 1) {
+            std::vector<llama_ubatch> ubatches;
+            if (kv_base->split_oasis_ubatches(balloc, n_ubatch, ubatches, /*n_rs_tail =*/ 0, /*allow_verify =*/ !embd_all)) {
+                auto sinfos_base = kv_base->prepare(ubatches);
+                if (!sinfos_base.empty()) {
+                    auto sinfos_swa = kv_swa->prepare(ubatches);
+                    if (!sinfos_swa.empty()) {
+                        assert(sinfos_base.size() == sinfos_swa.size());
+                        return std::make_unique<llama_kv_cache_iswa_context>(
+                                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
+                    }
+                }
+            }
+            return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+        }
+        if (kv_base->is_oasis_slot_poisoned(0)) {
+            LLAMA_LOG_ERROR("%s: OasisKV slot 0 is poisoned after an earlier backend failure; clear or reset the cache before reuse\n", __func__);
+            return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+        }
+    }
+
     // first try simple split
     do {
         if (!unified) {
@@ -254,14 +308,24 @@ bool llama_kv_cache_iswa::get_can_shift() const {
            kv_base->get_size() == kv_swa->get_size();
 }
 
+bool llama_kv_cache_iswa::is_oasiskv_active() const {
+    return kv_base && kv_base->is_oasiskv_active();
+}
+
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_base->state_write(io, seq_id, flags);
     kv_swa ->state_write(io, seq_id, flags);
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    kv_base->state_read(io, seq_id, flags);
-    kv_swa ->state_read(io, seq_id, flags);
+    try {
+        kv_base->state_read(io, seq_id, flags);
+        kv_swa->state_read(io, seq_id, flags);
+    } catch (...) {
+        kv_base->state_clear(seq_id);
+        kv_swa->state_clear(seq_id);
+        throw;
+    }
 }
 
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {

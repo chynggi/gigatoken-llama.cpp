@@ -3252,6 +3252,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
 
+    // OasisKV is only used on the target context; draft / MTP contexts keep their own compact dense KV
+    result.oasiskv            = false;
+    result.oasiskv_cache_mode = common_params::OASISKV_CACHE_MODE_OFF;
+
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
     //       something like `struct common_speculative_type_props common_speculative_type_get_props(...);`
@@ -3308,6 +3312,7 @@ common_speculative_init_result::common_speculative_init_result(
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
+    cparams.oasiskv   = false;
 
     std::string model_path;
     if (has_draft) {

@@ -358,6 +358,13 @@ struct cmd_params {
     std::vector<int>                 main_gpu;
     std::vector<bool>                no_kv_offload;
     std::vector<llama_flash_attn_type> flash_attn;
+    std::vector<bool>                oasiskv;
+    std::vector<int>                 oasiskv_resident;
+    std::vector<int>                 oasiskv_cap;
+    std::vector<float>               oasiskv_alpha;
+    std::vector<int>                 oasiskv_index;
+    std::vector<int>                 oasiskv_kv_quant;
+    std::vector<float>               oasiskv_beta;
     std::vector<std::vector<ggml_backend_dev_t>> devices;
     std::vector<std::vector<float>>  tensor_split;
     std::vector<std::vector<llama_model_tensor_buft_override>> tensor_buft_overrides;
@@ -404,6 +411,13 @@ static const cmd_params cmd_params_defaults = {
     /* main_gpu             */ { 0 },
     /* no_kv_offload        */ { false },
     /* flash_attn           */ { LLAMA_FLASH_ATTN_TYPE_AUTO },
+    /* oasiskv              */ { false },
+    /* oasiskv_resident     */ { 2048 },
+    /* oasiskv_cap          */ { 4 },
+    /* oasiskv_alpha        */ { -1.0f },
+    /* oasiskv_index        */ { LLAMA_OASISKV_INDEX_QUEST_INT8 },
+    /* oasiskv_kv_quant     */ { LLAMA_OASISKV_HOST_QUANT_INT8 },
+    /* oasiskv_beta         */ { 0.10f },
     /* devices              */ { {} },
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
     /* tensor_buft_overrides*/ { std::vector<llama_model_tensor_buft_override>{ { nullptr, nullptr } } },
@@ -476,6 +490,13 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
     printf("  -nkvo, --no-kv-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
     printf("  -fa, --flash-attn <on|off|auto>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.flash_attn, llama_flash_attn_type_name), ",").c_str());
+    printf("  --oasiskv <0|1>                                   (default: %s)\n", join(cmd_params_defaults.oasiskv, ",").c_str());
+    printf("  --oasiskv-resident, --oasiskv-window <n>          (0=auto, default: %s)\n", join(cmd_params_defaults.oasiskv_resident, ",").c_str());
+    printf("  --oasiskv-cap <n>                                 (default: %s)\n", join(cmd_params_defaults.oasiskv_cap, ",").c_str());
+    printf("  --oasiskv-alpha <f>                               (default: auto)\n");
+    printf("  --oasiskv-index <quest|sphere>                    (default: quest)\n");
+    printf("  --oasiskv-kv-quant <int8|wht_int4>                (default: int8)\n");
+    printf("  --oasiskv-beta <f>                                (default: 0.10)\n");
     printf("  -dev, --device <dev0/dev1/...>                    (default: auto)\n");
     printf("  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio> (default: %s)\n", join(transform_to_str(cmd_params_defaults.load_mode, llama_load_mode_name), ",").c_str());
     printf("  -lzm, --lazy-mode <on|auto|off>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.lazy_mode, lazy_mode_str), ",").c_str());
@@ -859,6 +880,79 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.flash_attn.insert(params.flash_attn.end(), types.begin(), types.end());
+            } else if (arg == "--oasiskv") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<bool>(argv[i], split_delim);
+                params.oasiskv.insert(params.oasiskv.end(), p.begin(), p.end());
+            } else if (arg == "--oasiskv-resident" || arg == "--oasiskv-window") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<int>(argv[i], split_delim);
+                params.oasiskv_resident.insert(params.oasiskv_resident.end(), p.begin(), p.end());
+            } else if (arg == "--oasiskv-cap") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<int>(argv[i], split_delim);
+                params.oasiskv_cap.insert(params.oasiskv_cap.end(), p.begin(), p.end());
+            } else if (arg == "--oasiskv-alpha") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<float>(argv[i], split_delim);
+                params.oasiskv_alpha.insert(params.oasiskv_alpha.end(), p.begin(), p.end());
+            } else if (arg == "--oasiskv-index") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+                for (const auto & s : p) {
+                    if (s == "quest") {
+                        params.oasiskv_index.push_back(LLAMA_OASISKV_INDEX_QUEST_INT8);
+                    } else if (s == "sphere") {
+                        params.oasiskv_index.push_back(LLAMA_OASISKV_INDEX_SPHERE_INT4);
+                    } else {
+                        invalid_param = true;
+                        break;
+                    }
+                }
+                if (invalid_param) {
+                    break;
+                }
+            } else if (arg == "--oasiskv-kv-quant") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+                for (const auto & s : p) {
+                    if (s == "int8") {
+                        params.oasiskv_kv_quant.push_back(LLAMA_OASISKV_HOST_QUANT_INT8);
+                    } else if (s == "wht_int4") {
+                        params.oasiskv_kv_quant.push_back(LLAMA_OASISKV_HOST_QUANT_WHT_INT4);
+                    } else {
+                        invalid_param = true;
+                        break;
+                    }
+                }
+                if (invalid_param) {
+                    break;
+                }
+            } else if (arg == "--oasiskv-beta") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<float>(argv[i], split_delim);
+                params.oasiskv_beta.insert(params.oasiskv_beta.end(), p.begin(), p.end());
             } else if (arg == "-embd" || arg == "--embeddings") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1136,6 +1230,27 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.flash_attn.empty()) {
         params.flash_attn = cmd_params_defaults.flash_attn;
     }
+    if (params.oasiskv.empty()) {
+        params.oasiskv = cmd_params_defaults.oasiskv;
+    }
+    if (params.oasiskv_resident.empty()) {
+        params.oasiskv_resident = cmd_params_defaults.oasiskv_resident;
+    }
+    if (params.oasiskv_cap.empty()) {
+        params.oasiskv_cap = cmd_params_defaults.oasiskv_cap;
+    }
+    if (params.oasiskv_alpha.empty()) {
+        params.oasiskv_alpha = cmd_params_defaults.oasiskv_alpha;
+    }
+    if (params.oasiskv_index.empty()) {
+        params.oasiskv_index = cmd_params_defaults.oasiskv_index;
+    }
+    if (params.oasiskv_kv_quant.empty()) {
+        params.oasiskv_kv_quant = cmd_params_defaults.oasiskv_kv_quant;
+    }
+    if (params.oasiskv_beta.empty()) {
+        params.oasiskv_beta = cmd_params_defaults.oasiskv_beta;
+    }
     if (params.devices.empty()) {
         params.devices = cmd_params_defaults.devices;
     }
@@ -1200,6 +1315,13 @@ struct cmd_params_instance {
     int                main_gpu;
     bool               no_kv_offload;
     llama_flash_attn_type flash_attn;
+    bool               oasiskv;
+    int                oasiskv_resident;
+    int                oasiskv_cap;
+    float              oasiskv_alpha;
+    int                oasiskv_index;
+    int                oasiskv_kv_quant;
+    float              oasiskv_beta;
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float> tensor_split;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
@@ -1283,6 +1405,13 @@ struct cmd_params_instance {
         cparams.type_v          = type_v;
         cparams.offload_kqv     = !no_kv_offload;
         cparams.flash_attn_type = flash_attn;
+        cparams.oasiskv         = oasiskv;
+        cparams.oasiskv_resident = oasiskv_resident;
+        cparams.oasiskv_cap     = oasiskv_cap;
+        cparams.oasiskv_alpha   = oasiskv_alpha;
+        cparams.oasiskv_index    = oasiskv_index;
+        cparams.oasiskv_kv_quant = oasiskv_kv_quant;
+        cparams.oasiskv_beta     = oasiskv_beta;
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
@@ -1318,6 +1447,13 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & tv : params.type_v)
     for (const auto & nkvo : params.no_kv_offload)
     for (const auto & fa : params.flash_attn)
+    for (const auto & okv : params.oasiskv)
+    for (const auto & okvr : params.oasiskv_resident)
+    for (const auto & okvc : params.oasiskv_cap)
+    for (const auto & okva : params.oasiskv_alpha)
+    for (const auto & okvi : params.oasiskv_index)
+    for (const auto & okvq : params.oasiskv_kv_quant)
+    for (const auto & okvb : params.oasiskv_beta)
     for (const auto & nt : params.n_threads)
     for (const auto & cm : params.cpu_mask)
     for (const auto & cs : params.cpu_strict)
@@ -1348,6 +1484,13 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .main_gpu              = */ mg,
                 /* .no_kv_offload         = */ nkvo,
                 /* .flash_attn            = */ fa,
+                /* .oasiskv               = */ okv,
+                /* .oasiskv_resident      = */ okvr,
+                /* .oasiskv_cap           = */ okvc,
+                /* .oasiskv_alpha         = */ okva,
+                /* .oasiskv_index         = */ okvi,
+                /* .oasiskv_kv_quant      = */ okvq,
+                /* .oasiskv_beta          = */ okvb,
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
@@ -1386,6 +1529,13 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .main_gpu              = */ mg,
                 /* .no_kv_offload         = */ nkvo,
                 /* .flash_attn            = */ fa,
+                /* .oasiskv               = */ okv,
+                /* .oasiskv_resident      = */ okvr,
+                /* .oasiskv_cap           = */ okvc,
+                /* .oasiskv_alpha         = */ okva,
+                /* .oasiskv_index         = */ okvi,
+                /* .oasiskv_kv_quant      = */ okvq,
+                /* .oasiskv_beta          = */ okvb,
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
@@ -1424,6 +1574,13 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .main_gpu              = */ mg,
                 /* .no_kv_offload         = */ nkvo,
                 /* .flash_attn            = */ fa,
+                /* .oasiskv               = */ okv,
+                /* .oasiskv_resident      = */ okvr,
+                /* .oasiskv_cap           = */ okvc,
+                /* .oasiskv_alpha         = */ okva,
+                /* .oasiskv_index         = */ okvi,
+                /* .oasiskv_kv_quant      = */ okvq,
+                /* .oasiskv_beta          = */ okvb,
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
@@ -1467,6 +1624,13 @@ struct test {
     int                      main_gpu;
     bool                     no_kv_offload;
     llama_flash_attn_type    flash_attn;
+    bool                     oasiskv;
+    int                      oasiskv_resident;
+    int                      oasiskv_cap;
+    float                    oasiskv_alpha;
+    int                      oasiskv_index;
+    int                      oasiskv_kv_quant;
+    float                    oasiskv_beta;
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float>       tensor_split;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
@@ -1507,7 +1671,14 @@ struct test {
         lazy_mode      = inst.lazy_mode;
         main_gpu       = inst.main_gpu;
         no_kv_offload  = inst.no_kv_offload;
-        flash_attn     = inst.flash_attn;
+        flash_attn       = inst.flash_attn;
+        oasiskv          = inst.oasiskv;
+        oasiskv_resident = inst.oasiskv_resident;
+        oasiskv_cap      = inst.oasiskv_cap;
+        oasiskv_alpha    = inst.oasiskv_alpha;
+        oasiskv_index    = inst.oasiskv_index;
+        oasiskv_kv_quant = inst.oasiskv_kv_quant;
+        oasiskv_beta     = inst.oasiskv_beta;
         devices        = inst.devices;
         tensor_split   = inst.tensor_split;
         tensor_buft_overrides = inst.tensor_buft_overrides;
@@ -1572,7 +1743,7 @@ struct test {
             "model_filename", "model_type",     "model_size",    "model_n_params", "n_batch",
             "n_ubatch",       "n_threads",      "cpu_mask",      "cpu_strict",     "poll",
             "type_k",         "type_v",         "n_gpu_layers",  "n_cpu_moe",      "split_mode",
-            "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
+            "main_gpu",       "no_kv_offload",  "flash_attn",    "oasiskv",       "oasiskv_resident", "oasiskv_cap", "oasiskv_index", "oasiskv_kv_quant", "devices",        "tensor_split",
             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
             "embeddings",
             "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
@@ -1589,11 +1760,12 @@ struct test {
             field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
             field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
             field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
-            field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn") {
+            field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn" ||
+            field == "oasiskv_resident" || field == "oasiskv_cap") {
             return INT;
         }
         if (field == "f16_kv" || field == "no_kv_offload" || field == "cpu_strict" ||
-            field == "embeddings" || field == "no_host" || field == "repack") {
+            field == "embeddings" || field == "no_host" || field == "repack" || field == "oasiskv") {
             return BOOL;
         }
         if (field == "avg_ts" || field == "stddev_ts") {
@@ -1665,6 +1837,11 @@ struct test {
                                             std::to_string(main_gpu),
                                             std::to_string(no_kv_offload),
                                             std::to_string((int) flash_attn),
+                                            std::to_string(oasiskv),
+                                            std::to_string(oasiskv_resident),
+                                            std::to_string(oasiskv_cap),
+                                            (oasiskv_index == LLAMA_OASISKV_INDEX_SPHERE_INT4 ? "sphere" : "quest"),
+                                            (oasiskv_kv_quant == LLAMA_OASISKV_HOST_QUANT_WHT_INT4 ? "wht_int4" : "int8"),
                                             devices_to_string(devices),
                                             tensor_split_str,
                                             tensor_buft_overrides_str,
@@ -1978,6 +2155,21 @@ struct markdown_printer : public printer {
         }
         if (params.flash_attn.size() > 1 || params.flash_attn != cmd_params_defaults.flash_attn) {
             fields.emplace_back("flash_attn");
+        }
+        if (params.oasiskv.size() > 1 || params.oasiskv != cmd_params_defaults.oasiskv) {
+            fields.emplace_back("oasiskv");
+        }
+        if (params.oasiskv_resident.size() > 1 || params.oasiskv_resident != cmd_params_defaults.oasiskv_resident) {
+            fields.emplace_back("oasiskv_resident");
+        }
+        if (params.oasiskv_cap.size() > 1 || params.oasiskv_cap != cmd_params_defaults.oasiskv_cap) {
+            fields.emplace_back("oasiskv_cap");
+        }
+        if (params.oasiskv_index.size() > 1 || params.oasiskv_index != cmd_params_defaults.oasiskv_index) {
+            fields.emplace_back("oasiskv_index");
+        }
+        if (params.oasiskv_kv_quant.size() > 1 || params.oasiskv_kv_quant != cmd_params_defaults.oasiskv_kv_quant) {
+            fields.emplace_back("oasiskv_kv_quant");
         }
         if (params.devices.size() > 1 || params.devices != cmd_params_defaults.devices) {
             fields.emplace_back("devices");

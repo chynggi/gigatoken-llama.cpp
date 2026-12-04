@@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+    const llama_oasiskv_params & oasiskv) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -50,7 +51,10 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        false,
+        oasiskv
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -74,34 +78,48 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
-        while (true) {
-            llama_ubatch ubatch;
-
-            if (embd_all) {
-                // if all tokens are output, split by sequence
-                ubatch = balloc.split_seq(n_ubatch);
-            } else {
-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (mem_attn->get_n_stream() == 1);
-
-                // [TAG_RECURRENT_ROLLBACK_SPLITS]
-                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                //   so that the rollback snapshots remain valid
-                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
-
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
-            }
-
-            if (ubatch.n_tokens == 0) {
+        if (mem_attn && mem_attn->is_oasis_enabled()) {
+            mem_attn->set_oasis_batch_allow_verify(!embd_all);
+        }
+        if (mem_attn && mem_attn->is_oasis_enabled() && mem_attn->get_n_seq_max() > 1) {
+            const uint32_t n_rs_tail = (mem_recr && mem_recr->n_rs_seq > 0) ? (mem_recr->n_rs_seq + 1) : 0;
+            if (!mem_attn->split_oasis_ubatches(balloc, n_ubatch, ubatches, n_rs_tail, /*allow_verify =*/ !embd_all)) {
                 break;
             }
+        } else {
+            if (mem_attn && mem_attn->is_oasis_enabled() && mem_attn->is_oasis_slot_poisoned(0)) {
+                LLAMA_LOG_ERROR("%s: OasisKV slot 0 is poisoned after an earlier backend failure; clear or reset the cache before reuse\n", __func__);
+                break;
+            }
+            while (true) {
+                llama_ubatch ubatch;
 
-            ubatches.push_back(std::move(ubatch)); // NOLINT
-        }
+                if (embd_all) {
+                    // if all tokens are output, split by sequence
+                    ubatch = balloc.split_seq(n_ubatch);
+                } else {
+                    // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+                    const bool unified = (mem_attn->get_n_stream() == 1);
 
-        if (balloc.get_n_used() < balloc.get_n_tokens()) {
-            // failed to find a suitable split
-            break;
+                    // [TAG_RECURRENT_ROLLBACK_SPLITS]
+                    // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+                    //   so that the rollback snapshots remain valid
+                    const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+
+                    ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                }
+
+                if (ubatch.n_tokens == 0) {
+                    break;
+                }
+
+                ubatches.push_back(std::move(ubatch)); // NOLINT
+            }
+
+            if (balloc.get_n_used() < balloc.get_n_tokens()) {
+                // failed to find a suitable split
+                break;
+            }
         }
 
         // prepare the recurrent batches first
@@ -144,12 +162,27 @@ void llama_memory_hybrid::clear(bool data) {
 }
 
 bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (mem_attn->is_oasis_enabled() && !mem_attn->can_oasis_seq_rm(seq_id, p0, p1)) {
+        return false;
+    }
     // Try removing from the recurrent cache first since it may fail. If it does
     // fail, the cache will not have been mutated.
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
         return false;
     }
-    return mem_attn->seq_rm(seq_id, p0, p1);
+    if (!mem_attn->seq_rm(seq_id, p0, p1)) {
+        // Backend failure after recurrent mutation: invalidate affected slot(s) in both caches
+        // so divergent recurrent vs attention state can never be reused.
+        if (seq_id < 0) {
+            mem_recr->clear(true);
+            mem_attn->clear(true);
+        } else {
+            mem_recr->seq_rm(seq_id, -1, -1);
+            mem_attn->seq_rm(seq_id, -1, -1);
+        }
+        return false;
+    }
+    return true;
 }
 
 void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -196,13 +229,17 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    mem_attn->state_read(io, seq_id, flags);
-
     try {
+        mem_attn->state_read(io, seq_id, flags);
         mem_recr->state_read(io, seq_id, flags);
     } catch (...) {
         // a failed restore leaves the sequence empty in both caches
         mem_attn->state_clear(seq_id);
+        if (seq_id == -1) {
+            mem_recr->clear(true);
+        } else {
+            mem_recr->seq_rm(seq_id, -1, -1);
+        }
 
         throw;
     }
@@ -210,6 +247,10 @@ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
 
 llama_kv_cache * llama_memory_hybrid::get_mem_attn() const {
     return mem_attn.get();
+}
+
+bool llama_memory_hybrid::is_oasiskv_active() const {
+    return mem_attn && mem_attn->is_oasiskv_active();
 }
 
 llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {

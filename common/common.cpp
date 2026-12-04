@@ -1946,6 +1946,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.oasiskv           = params.oasiskv;
+    cparams.oasiskv_resident  = params.oasiskv_resident;
+    cparams.oasiskv_cap       = params.oasiskv_cap;
+    cparams.oasiskv_alpha     = params.oasiskv_alpha;
+    cparams.oasiskv_index     = params.oasiskv_index;
+    cparams.oasiskv_kv_quant  = params.oasiskv_kv_quant;
+    cparams.oasiskv_beta      = params.oasiskv_beta;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

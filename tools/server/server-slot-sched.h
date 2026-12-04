@@ -3,8 +3,10 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <cstdint>
 #include <list>
 #include <memory>
+#include <string>
 #include <vector>
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
@@ -66,11 +68,27 @@ struct server_prompt_data {
     }
 };
 
+enum server_prompt_cache_mode {
+    SERVER_PROMPT_CACHE_MODE_RAM   = 0,
+    SERVER_PROMPT_CACHE_MODE_NVME  = 1,
+    SERVER_PROMPT_CACHE_MODE_MIXED = 2,
+};
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
-    size_t size() const {
+    // Optional NVMe disk backing (used in NVME and MIXED modes)
+    std::string nvme_path;
+    size_t      nvme_bytes = 0;
+    std::string nvme_drft_path;
+    size_t      nvme_drft_bytes = 0;
+
+    bool is_on_nvme() const {
+        return !nvme_path.empty();
+    }
+
+    size_t ram_size() const {
         size_t res = data.size();
 
         for (const auto & ckpt : prompt.checkpoints) {
@@ -79,27 +97,70 @@ struct server_prompt_cache_state {
 
         return res;
     }
+
+    size_t nvme_size() const {
+        return nvme_bytes + nvme_drft_bytes;
+    }
+
+    size_t size() const {
+        return ram_size() + nvme_size();
+    }
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
+    server_prompt_cache(
+            int32_t limit_size_mib,
+            size_t limit_tokens,
+            server_prompt_cache_mode cache_mode = SERVER_PROMPT_CACHE_MODE_RAM,
+            const std::string & cache_dir = "",
+            int32_t nvme_limit_mib = 0) {
+        this->limit_size       = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
+        this->limit_tokens     = limit_tokens;
+        this->cache_mode       = cache_mode;
+        this->cache_dir        = cache_dir;
+        this->nvme_limit_size  = 1024ull*1024ull*(nvme_limit_mib < 0 ? 0 : nvme_limit_mib);
     }
+
+    ~server_prompt_cache();
 
     std::list<server_prompt_cache_state> states;
 
-    // in bytes, 0 = no limit
+    // tiering config
+    server_prompt_cache_mode cache_mode = SERVER_PROMPT_CACHE_MODE_RAM;
+    std::string cache_dir;
+    uint64_t next_nvme_id = 1;
+
+    // in bytes, 0 = no limit (RAM budget in RAM/MIXED modes)
     size_t limit_size = 0;
+
+    // in bytes, 0 = no limit (NVMe budget in NVME/MIXED modes)
+    size_t nvme_limit_size = 0;
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
+
+    size_t ram_size() const;
+
+    size_t nvme_size() const;
 
     size_t size() const;
 
     size_t n_tokens() const;
 
+    void remove_nvme_files(server_prompt_cache_state & state) const;
+
+    void erase_state(std::list<server_prompt_cache_state>::iterator it);
+
+    bool spill_to_nvme(server_prompt_cache_state & state);
+
+    void evict_oldest_nvme_to_fit(size_t extra_bytes);
+
+    void spill_oldest_ram_to_fit(size_t extra_bytes, server_prompt_cache_state * skip_state = nullptr);
+
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+
+    // finalize tier placement (RAM / NVMe spill / eviction) right after state_seq_get_data_ext succeeds
+    bool commit_save(server_prompt_cache_state * state);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`

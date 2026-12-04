@@ -7,6 +7,7 @@
 #import "ggml-metal-common.h"
 #import "ggml-metal-ops.h"
 #import "ggml-metal-fusion.h"
+#import "oasiskv.h"
 
 #import <Foundation/Foundation.h>
 
@@ -518,6 +519,79 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             ctx->cb_start[n_cb] = gf->n_nodes;
         }
 
+        // OasisKV graphs: encode every node sequentially on this thread into ONE command buffer.
+        // The OasisKV ops mutate host-side slot state (seq_len / flushed blocks / step) while they
+        // are encoded and must stay in graph order, so they cannot be split across concurrently
+        // encoded command buffers. The command buffer retains its resources, so OasisKV buffers
+        // replaced or freed on the host (e.g. prefill scratch growth) outlive the GPU work.
+        // The command buffer is not enqueued before encoding finishes: a failed or aborted encode
+        // drops it without committing, and an enqueued-but-uncommitted buffer would stall the queue.
+        // deliberate: no encode/execute overlap for these graphs; chunked commits if it matters.
+        if (ggml_metal_oasiskv_graph_has_ops(gf)) {
+            // checked once, before any OasisKV op edits host-side slot state: aborting between
+            // nodes would leave that state ahead of GPU work that never runs
+            if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) {
+                return GGML_STATUS_ABORTED;
+            }
+
+            id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+
+            id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+            [cmd_buf retain];
+
+            ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, 0, gf->n_nodes,
+                    ctx->use_concurrency, false, ctx->debug_graph);
+
+            bool ok = true;
+            for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+                const int res = ggml_metal_op_encode(ctx_op, idx);
+                if (res < 0) {
+                    ok = false;
+                    break;
+                }
+                if (res == 0) {
+                    break;
+                }
+
+                idx += res - 1;
+            }
+
+            ggml_metal_op_free(ctx_op); // ends the active encoder
+
+            if (!ok) {
+                GGML_LOG_ERROR("%s: OasisKV graph encode failed; the command buffer was not committed - "
+                        "recreate the backend to recover\n", __func__);
+                ggml_metal_oasiskv_graph_discarded(cmd_buf);
+                [cmd_buf release];
+                // ops encoded before the failure may already have advanced OasisKV host-side state
+                ctx->has_error = true;
+                return GGML_STATUS_FAILED;
+            }
+
+            [cmd_buf commit];
+
+            // deliberate: wait here so GPU execution errors return GGML_STATUS_FAILED to
+            // llama_context::decode before logits are exposed, and so no OasisKV graph command
+            // buffer stays in flight across calls (prevents scratch-wrapper residency races).
+            [cmd_buf waitUntilCompleted];
+            const MTLCommandBufferStatus status = [cmd_buf status];
+            if (status != MTLCommandBufferStatusCompleted) {
+                NSError * err = [cmd_buf error];
+                GGML_LOG_ERROR("%s: OasisKV graph command buffer failed with status %lu (%s) - "
+                        "recreate the backend to recover\n", __func__,
+                        (unsigned long) status, err ? [[err localizedDescription] UTF8String] : "unknown error");
+                ggml_metal_oasiskv_graph_discarded(cmd_buf);
+                [cmd_buf release];
+                ctx->has_error = true;
+                return GGML_STATUS_FAILED;
+            }
+
+            ggml_metal_oasiskv_graph_completed(cmd_buf);
+            [cmd_buf release];
+
+            return GGML_STATUS_SUCCESS;
+        }
+
         if (ctx->capture_compute >= 0) {
             ctx->capture_compute--;
         }
@@ -586,7 +660,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
-                    if (res == 0) {
+                    if (res <= 0) {
                         break;
                     }
 
@@ -729,7 +803,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     //const int64_t t_start = ggml_time_us();
 
-    if (ctx->use_graph_optimize) {
+    // OasisKV ops write hot slabs that later nodes read through other tensors (hidden aliasing),
+    // so the concurrency reorder must not hoist nodes across them: keep graph order
+    if (ctx->use_graph_optimize && !ggml_metal_oasiskv_graph_has_ops(gf)) {
         ggml_graph_optimize(gf);
     }
 
@@ -818,7 +894,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);
-            if (res == 0) {
+            if (res <= 0) {
                 break;
             }
 

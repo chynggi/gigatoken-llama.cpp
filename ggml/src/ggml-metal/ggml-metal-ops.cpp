@@ -9,6 +9,7 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-tuning.h"
+#include "oasiskv.h"
 
 #include <cassert>
 #include <algorithm>
@@ -44,6 +45,7 @@ struct ggml_metal_op {
         int  debug_graph) {
         this->dev             = dev;
         this->lib             = ggml_metal_device_get_library(dev);
+        this->cmd_buf         = cmd_buf;
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
         this->finfo           = finfo;
@@ -103,6 +105,7 @@ struct ggml_metal_op {
 
     ggml_metal_device_t  dev;
     ggml_metal_library_t lib;
+    ggml_metal_cmd_buf_t cmd_buf;
     ggml_metal_encoder_t enc;
     ggml_mem_ranges_t    mem_ranges;
 
@@ -217,6 +220,28 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
 
     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return 1;
+    }
+
+    // OasisKV custom op: the core encodes its own serial compute encoder on the same command
+    // buffer, so end ours first and continue the graph on a fresh encoder (command buffer order
+    // makes the OasisKV writes visible to the following nodes and vice versa)
+    if (ggml_metal_oasiskv_is_op(node)) {
+        if (ctx->debug_graph > 0) {
+            GGML_LOG_DEBUG("%s: node[%5d] - %-12s %-12s %s\n", __func__, idx, ggml_op_name(node->op), ggml_get_name(node), "(oasiskv)");
+        }
+
+        ggml_metal_encoder_end_encoding(ctx->enc);
+        ggml_metal_encoder_free(ctx->enc);
+
+        const bool ok = ggml_metal_oasiskv_compute(ctx->dev, ctx->cmd_buf, node);
+
+        // always reopen an encoder so ggml_metal_op_free stays valid on failure
+        ctx->enc = ggml_metal_encoder_init(ctx->cmd_buf, ctx->use_concurrency);
+        if (ctx->mem_ranges) {
+            ggml_mem_ranges_reset(ctx->mem_ranges);
+        }
+
+        return ok ? 1 : -1;
     }
 
     int n_fuse = 1;
@@ -549,17 +574,23 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
 }
 
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
-    if (ctx->use_capture) {
+    // an OasisKV node swaps the encoder, so it cannot be wrapped in a debug group
+    const bool use_debug_group = ctx->use_capture && !ggml_metal_oasiskv_is_op(ctx->node(idx));
+
+    if (use_debug_group) {
         ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
     }
 
     int res = ggml_metal_op_encode_impl(ctx, idx);
+    if (res < 0) {
+        return res; // encode failure (OasisKV); the command buffer must not be committed
+    }
     if (idx + res > ctx->n_nodes()) {
         GGML_ABORT("fusion error: nodes spanning multiple encoders have been fused. this indicates a bug in the fusion logic %s",
                 "https://github.com/ggml-org/llama.cpp/pull/14849");
     }
 
-    if (ctx->use_capture) {
+    if (use_debug_group) {
         ggml_metal_encoder_debug_group_pop(ctx->enc);
     }
 

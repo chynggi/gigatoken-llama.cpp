@@ -374,6 +374,16 @@ extern "C" {
 
     // NOTE: changing the default values of parameters marked as [EXPERIMENTAL] may cause crashes or incorrect results in certain configurations
     //       https://github.com/ggml-org/llama.cpp/pull/7544
+    enum llama_oasiskv_index_mode {
+        LLAMA_OASISKV_INDEX_QUEST_INT8  = 0,
+        LLAMA_OASISKV_INDEX_SPHERE_INT4 = 1,
+    };
+
+    enum llama_oasiskv_host_quant {
+        LLAMA_OASISKV_HOST_QUANT_INT8     = 0,
+        LLAMA_OASISKV_HOST_QUANT_WHT_INT4 = 1,
+    };
+
     struct llama_context_params {
         uint32_t n_ctx;                 // text context, 0 = from model
         uint32_t n_batch;               // logical maximum batch size that can be submitted to llama_decode
@@ -442,6 +452,15 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // OasisKV sparse GPU hot-slab + pinned host INT8 KV cache offload (default: disabled)
+        bool    oasiskv;          // enable OasisKV for full-attention layers (requires CUDA / ROCm / Metal + FlashAttention)
+        int32_t oasiskv_resident; // hot-slab token capacity per full-attention layer (multiple of 256, 0 = auto, default: 2048)
+        int32_t oasiskv_cap;      // max blocks admitted per KV head per decode step (default: 4)
+        float   oasiskv_alpha;    // Shrunk-Box Quest alpha in [0, 1], negative = auto (0.25 for D>=256, 1.0 for D<256)
+        int32_t oasiskv_index;    // enum llama_oasiskv_index_mode (0 = quest, 1 = sphere)
+        int32_t oasiskv_kv_quant; // enum llama_oasiskv_host_quant (0 = int8, 1 = wht_int4)
+        float   oasiskv_beta;     // SphereIndex radius weight beta >= 0 (default: 0.10)
     };
 
     struct llama_model_tensor_override {

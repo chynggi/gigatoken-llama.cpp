@@ -8,6 +8,7 @@
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
 #include "ggml-metal-tuning.h"
+#include "oasiskv.h"
 
 #include <mutex>
 #include <string>
@@ -825,6 +826,65 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped(ggml_backen
     return ggml_backend_buffer_init(ggml_backend_metal_buffer_type_mapped(props_dev->device), ggml_backend_metal_buffer_shared_i, res, size);
 }
 
+// OasisKV helpers (declared in oasiskv.h)
+
+int ggml_backend_metal_oasiskv_dev_get_index(ggml_backend_dev_t dev) {
+    if (dev == nullptr || ggml_backend_dev_backend_reg(dev) != ggml_backend_metal_reg()) {
+        return -1;
+    }
+
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props((ggml_metal_device_t)dev->context);
+
+    // the OasisKV core addresses every operand through its CPU pointer: shared buffers are required
+    if (!props_dev->has_unified_memory || !props_dev->use_shared_buffers) {
+        GGML_LOG_WARN("%s: OasisKV requires unified memory with shared Metal buffers (%s: unified = %d, shared buffers = %d)\n",
+                __func__, props_dev->name, props_dev->has_unified_memory, props_dev->use_shared_buffers);
+        return -1;
+    }
+
+    return props_dev->device;
+}
+
+ggml_metal_device_t ggml_backend_metal_oasiskv_device(int device_id) {
+    ggml_backend_reg_t reg = ggml_backend_metal_reg();
+    if (device_id < 0 || (size_t) device_id >= ggml_backend_reg_dev_count(reg)) {
+        return nullptr;
+    }
+
+    return (ggml_metal_device_t)ggml_backend_reg_dev_get(reg, device_id)->context;
+}
+
+bool ggml_backend_metal_oasiskv_tensor_buffer_id(const ggml_tensor * t, ggml_metal_buffer_id * out) {
+    ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    if (buffer == nullptr || !ggml_backend_buffer_is_metal(buffer)) {
+        return false;
+    }
+
+    ggml_metal_buffer_t ctx = (ggml_metal_buffer_t)buffer->context;
+    if (!ggml_metal_buffer_is_shared(ctx)) {
+        return false;
+    }
+
+    *out = ggml_metal_buffer_get_id(ctx, t);
+
+    return out->metal != nullptr;
+}
+
+ggml_backend_buffer_t ggml_backend_metal_oasiskv_wrap(int device_id, void * mtl_buffer, size_t offs, size_t size) {
+    ggml_metal_device_t ctx_dev = ggml_backend_metal_oasiskv_device(device_id);
+    if (ctx_dev == nullptr) {
+        GGML_LOG_ERROR("%s: invalid Metal device id %d\n", __func__, device_id);
+        return nullptr;
+    }
+
+    ggml_metal_buffer_t res = ggml_metal_buffer_wrap(ctx_dev, mtl_buffer, offs, size);
+    if (res == nullptr) {
+        return nullptr;
+    }
+
+    return ggml_backend_buffer_init(ggml_backend_metal_buffer_type_shared(device_id), ggml_backend_metal_buffer_shared_i, res, size);
+}
+
 static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
@@ -1020,6 +1080,9 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
+    }
+    if (strcmp(name, "ggml_backend_oasiskv_get_api") == 0) {
+        return (void *)ggml_metal_oasiskv_get_api;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

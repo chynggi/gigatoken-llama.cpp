@@ -5,6 +5,7 @@
 #import "ggml-backend-impl.h"
 #import "ggml-metal-impl.h"
 #import "ggml-metal-common.h"
+#import "oasiskv.h"
 
 #include <Foundation/Foundation.h>
 
@@ -1587,6 +1588,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
     }
 
     switch (op->op) {
+        case GGML_OP_CUSTOM:
+            // only OasisKV custom ops (identified by their descriptor) run on Metal
+            return ggml_metal_oasiskv_supports_op(dev, op);
         case GGML_OP_SCALE:
             return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
         case GGML_OP_FILL:
@@ -2346,6 +2350,49 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
+        free(res);
+        return NULL;
+    }
+
+    ggml_metal_device_rsets_add(dev, res->rset);
+
+    return res;
+}
+
+ggml_metal_buffer_t ggml_metal_buffer_wrap(ggml_metal_device_t dev, void * mtl_buffer, size_t offs, size_t size) {
+    id<MTLBuffer> mtl = (id<MTLBuffer>) mtl_buffer;
+
+    if (mtl == nil || mtl.storageMode != MTLStorageModeShared || mtl.device != dev->mtl_device ||
+        [mtl contents] == NULL || offs > mtl.length || size > mtl.length - offs) {
+        GGML_LOG_ERROR("%s: error: invalid buffer view (offs = %zu, size = %zu)\n", __func__, offs, size);
+        return NULL;
+    }
+
+    ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
+    if (res == NULL) {
+        GGML_LOG_ERROR("%s: error: failed to allocate the buffer view\n", __func__);
+        return NULL;
+    }
+
+    res->dev = dev;
+
+    res->all_data = (char *) [mtl contents] + offs;
+    res->all_size = size;
+
+    res->is_shared = true;
+    res->owned     = false; // the memory belongs to the MTLBuffer owner; the view only holds a retain
+
+    // tensor offsets are resolved relative to the MTLBuffer base (ggml_metal_buffer_get_id)
+    res->n_buffers        = 1;
+    res->buffers[0].data  = [mtl contents];
+    res->buffers[0].size  = offs + size;
+    res->buffers[0].metal = [mtl retain];
+
+    res->use_residency_sets = ggml_metal_device_get_props(dev)->use_residency_sets;
+
+    if (!ggml_metal_buffer_rset_init(res)) {
+        GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
+        [res->buffers[0].metal release];
         free(res);
         return NULL;
     }

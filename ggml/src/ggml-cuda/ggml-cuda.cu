@@ -75,6 +75,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/oasiskv.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -124,6 +125,10 @@ static int ggml_cuda_get_physical_device(int device) {
     const ggml_cuda_device_info & info = ggml_cuda_info();
     GGML_ASSERT(device >= 0 && device < info.device_count);
     return info.devices[device].physical_device;
+}
+
+int ggml_cuda_oasiskv_get_physical_device(int device) {
+    return ggml_cuda_get_physical_device(device);
 }
 
 // this is faster on Windows
@@ -1027,15 +1032,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
+    bool owns_ptr = true;
     std::string name;
 
-    ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
-        device(device), dev_ptr(dev_ptr),
+    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, bool owns_ptr = true) :
+        device(device), dev_ptr(dev_ptr), owns_ptr(owns_ptr),
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        CUDA_CHECK(cudaFree(dev_ptr));
+        if (owns_ptr && dev_ptr != nullptr) {
+            CUDA_CHECK(cudaFree(dev_ptr));
+        }
     }
 };
 
@@ -1299,6 +1307,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
 
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+ggml_backend_buffer_t ggml_backend_cuda_buffer_from_ptr(int device, void * dev_ptr, size_t size) {
+    ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(device);
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, dev_ptr, /*owns_ptr =*/ false);
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }
 
@@ -2958,6 +2972,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_top_k_mask(ctx, dst);
             break;
         case GGML_OP_CUSTOM:
+            if (ggml_cuda_oasiskv_is_op(dst)) {
+                ggml_cuda_oasiskv_compute(ctx, dst);
+                break;
+            }
             if (!ggml_cuda_op_internal(ctx, dst)) {
                 return false;
             }
@@ -3138,6 +3156,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+        if (node->op == GGML_OP_CUSTOM && ggml_cuda_oasiskv_is_op(node) && !ggml_cuda_oasiskv_graph_compatible(node)) {
+            // Prefill ops or non-UVA fallback require host staging/sync; disable CUDA graph capture.
+            use_cuda_graph = false;
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to non-graph-compatible OasisKV op\n", __func__);
+            }
+        }
+
         if (!use_cuda_graph) {
             break;
         }
@@ -3278,6 +3304,9 @@ static int ggml_cuda_graph_chunk_size() {
 
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
+    // Join any forked OasisKV bg_stream work back into main_stream before ending capture
+    ggml_cuda_oasiskv_pre_end_capture(*cuda_ctx);
+
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
@@ -3592,6 +3621,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    if (use_cuda_graph) {
+        // Ensure any prior eager/prefill OasisKV bg_stream work joins main_stream before capture or replay
+        ggml_cuda_oasiskv_pre_graph_launch(*cuda_ctx, cgraph);
+    }
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
@@ -4729,7 +4763,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_CUSTOM:
-            return ggml_cuda_internal_op_supported(op);
+            return ggml_cuda_oasiskv_supports_op(dev_ctx->device, op) || ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
             return false;
@@ -4765,6 +4799,10 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
 
 static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+
+    if (op->op == GGML_OP_CUSTOM && ggml_cuda_oasiskv_supports_op(dev_ctx->device, op)) {
+        return true;
+    }
 
     return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }
@@ -4817,6 +4855,14 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .event_free              = */ ggml_backend_cuda_device_event_free,
     /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
 };
+
+int ggml_backend_cuda_dev_get_index(ggml_backend_dev_t dev) {
+    if (!dev || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
+        return -1;
+    }
+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    return dev_ctx->device;
+}
 
 // backend reg
 
@@ -4930,6 +4976,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    // Backend-neutral OasisKV API (v7+); legacy CUDA-only name kept as an alias for one release.
+    if (strcmp(name, "ggml_backend_oasiskv_get_api") == 0 || strcmp(name, "ggml_cuda_oasiskv_get_api") == 0) {
+        return (void *)ggml_cuda_oasiskv_get_api;
     }
     return nullptr;
 }

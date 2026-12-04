@@ -1741,6 +1741,106 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--oasiskv"},
+        {"--no-oasiskv"},
+        "enable BasinKV/OasisKV sparse GPU hot-slab + pinned host KV offload for full-attention layers (CUDA / ROCm / Apple Metal, requires F16 KV cache (BF16 on CUDA / ROCm only), supports parallel slots -np >= 1, default: disabled)",
+        [](common_params & params, bool value) {
+            params.oasiskv = value;
+        }
+    ).set_env("LLAMA_ARG_OASISKV"));
+    add_opt(common_arg(
+        {"--oasiskv-resident", "--oasiskv-window"}, "N",
+        string_format("OasisKV hot-slab token capacity per full-attention layer, multiple of 256 or 0 for principled auto-sizing (default: %d)", params.oasiskv_resident),
+        [](common_params & params, int value) {
+            params.oasiskv_resident = value;
+        }
+    ).set_env("LLAMA_ARG_OASISKV_RESIDENT"));
+    add_opt(common_arg(
+        {"--oasiskv-cap"}, "N",
+        string_format("OasisKV max blocks admitted per KV head per decode step (default: %d)", params.oasiskv_cap),
+        [](common_params & params, int value) {
+            params.oasiskv_cap = value;
+        }
+    ).set_env("LLAMA_ARG_OASISKV_CAP"));
+    add_opt(common_arg(
+        {"--oasiskv-alpha"}, "F",
+        "OasisKV Shrunk-Box Quest alpha in [0, 1]; negative = auto (0.25 for D>=256, 1.0 for D<256)",
+        [](common_params & params, const std::string & value) {
+            params.oasiskv_alpha = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_OASISKV_ALPHA"));
+    add_opt(common_arg(
+        {"--oasiskv-index"}, "{quest,sphere}",
+        "OasisKV GPU block index mode: 'quest' (INT8 Shrunk-Box) or 'sphere' (INT4 WHT SphereIndex, 3.82x smaller VRAM, default: quest)",
+        [](common_params & params, const std::string & value) {
+            if (value == "quest") {
+                params.oasiskv_index = LLAMA_OASISKV_INDEX_QUEST_INT8;
+            } else if (value == "sphere") {
+                params.oasiskv_index = LLAMA_OASISKV_INDEX_SPHERE_INT4;
+            } else {
+                throw std::invalid_argument(string_format("invalid value for --oasiskv-index: '%s' (expected 'quest' or 'sphere')", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_OASISKV_INDEX"));
+    add_opt(common_arg(
+        {"--oasiskv-beta"}, "F",
+        string_format("OasisKV SphereIndex Euclidean radius weight beta >= 0 (default: %.2f)", params.oasiskv_beta),
+        [](common_params & params, const std::string & value) {
+            params.oasiskv_beta = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_OASISKV_BETA"));
+    add_opt(common_arg(
+        {"--oasiskv-kv-quant"}, "{int8,wht_int4}",
+        "OasisKV host pinned KV compression mode: 'int8' (default) or 'wht_int4' (2x smaller host RAM, requires head_dim in {64,128,192,256,320,512})",
+        [](common_params & params, const std::string & value) {
+            if (value == "int8") {
+                params.oasiskv_kv_quant = LLAMA_OASISKV_HOST_QUANT_INT8;
+            } else if (value == "wht_int4") {
+                params.oasiskv_kv_quant = LLAMA_OASISKV_HOST_QUANT_WHT_INT4;
+            } else {
+                throw std::invalid_argument(string_format("invalid value for --oasiskv-kv-quant: '%s' (expected 'int8' or 'wht_int4')", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_OASISKV_KV_QUANT"));
+    add_opt(common_arg(
+        {"--oasiskv-cache-mode"}, "{off,ram,nvme,mixed}",
+        "OasisKV server prompt cache tiering mode: 'off' (default), 'ram' (DDR5 LRU), 'nvme' (disk-backed, 0 idle RAM), or 'mixed' (RAM hot + NVMe spill)",
+        [](common_params & params, const std::string & value) {
+            if (value == "off") {
+                params.oasiskv_cache_mode = common_params::OASISKV_CACHE_MODE_OFF;
+            } else if (value == "ram") {
+                params.oasiskv_cache_mode = common_params::OASISKV_CACHE_MODE_RAM;
+            } else if (value == "nvme") {
+                params.oasiskv_cache_mode = common_params::OASISKV_CACHE_MODE_NVME;
+            } else if (value == "mixed") {
+                params.oasiskv_cache_mode = common_params::OASISKV_CACHE_MODE_MIXED;
+            } else {
+                throw std::invalid_argument(string_format("invalid value for --oasiskv-cache-mode: '%s' (expected 'off', 'ram', 'nvme', or 'mixed')", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_OASISKV_CACHE_MODE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--oasiskv-cache-dir"}, "PATH",
+        "directory for OasisKV NVMe/mixed prompt cache state files (required when --oasiskv-cache-mode is 'nvme' or 'mixed')",
+        [](common_params & params, const std::string & value) {
+            params.oasiskv_cache_dir = value;
+        }
+    ).set_env("LLAMA_ARG_OASISKV_CACHE_DIR").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--oasiskv-cache-ram-mb"}, "N",
+        string_format("OasisKV prompt cache RAM budget in MiB for 'ram'/'mixed' modes (default: %d)", params.oasiskv_cache_ram_mb),
+        [](common_params & params, int value) {
+            params.oasiskv_cache_ram_mb = value;
+        }
+    ).set_env("LLAMA_ARG_OASISKV_CACHE_RAM_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--oasiskv-cache-nvme-mb"}, "N",
+        string_format("OasisKV prompt cache NVMe budget in MiB for 'nvme'/'mixed' modes (default: %d)", params.oasiskv_cache_nvme_mb),
+        [](common_params & params, int value) {
+            params.oasiskv_cache_nvme_mb = value;
+        }
+    ).set_env("LLAMA_ARG_OASISKV_CACHE_NVME_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

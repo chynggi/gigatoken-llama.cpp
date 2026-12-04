@@ -25,6 +25,7 @@ void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
+// number of nodes encoded (> 0), 0 to stop, < 0 on failure (the command buffer must not be committed)
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
 //

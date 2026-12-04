@@ -365,6 +365,11 @@ struct server_slot {
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
+        if (cur_size_tgt == 0 || (ctx_dft && cur_size_dft == 0)) {
+            SLT_ERR(*this, "%s", "failed to query prompt state size (got 0 bytes)\n");
+            return false;
+        }
+
         const size_t cur_size = cur_size_tgt + cur_size_dft;
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
@@ -379,7 +384,12 @@ struct server_slot {
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
-            prompt_cache.states.pop_back();
+            prompt_cache.erase_state(std::prev(prompt_cache.states.end()));
+            return false;
+        }
+
+        if (!prompt_cache.commit_save(cur)) {
+            SLT_ERR(*this, "%s", "failed to commit prompt state to cache tier\n");
             return false;
         }
 
@@ -1641,7 +1651,33 @@ private:
             params_base.cache_idle_slots = false;
         }
 
-        if (params_base.cache_ram_mib != 0) {
+        if (params_base.oasiskv && params_base.oasiskv_cache_mode != common_params::OASISKV_CACHE_MODE_OFF) {
+            const bool need_dir =
+                params_base.oasiskv_cache_mode == common_params::OASISKV_CACHE_MODE_NVME ||
+                params_base.oasiskv_cache_mode == common_params::OASISKV_CACHE_MODE_MIXED;
+            if (need_dir && params_base.oasiskv_cache_dir.empty()) {
+                SRV_ERR("%s", "OasisKV --oasiskv-cache-mode nvme/mixed requires --oasiskv-cache-dir <path>\n");
+                return false;
+            }
+            server_prompt_cache_mode mode = SERVER_PROMPT_CACHE_MODE_RAM;
+            int32_t ram_mb  = params_base.oasiskv_cache_ram_mb;
+            int32_t nvme_mb = 0;
+            const char * mode_str = "ram";
+            if (params_base.oasiskv_cache_mode == common_params::OASISKV_CACHE_MODE_NVME) {
+                mode     = SERVER_PROMPT_CACHE_MODE_NVME;
+                ram_mb   = 0;
+                nvme_mb  = params_base.oasiskv_cache_nvme_mb;
+                mode_str = "nvme";
+            } else if (params_base.oasiskv_cache_mode == common_params::OASISKV_CACHE_MODE_MIXED) {
+                mode     = SERVER_PROMPT_CACHE_MODE_MIXED;
+                nvme_mb  = params_base.oasiskv_cache_nvme_mb;
+                mode_str = "mixed";
+            }
+            SRV_INF("OasisKV tiered prompt cache enabled: mode=%s, ram=%d MiB, nvme=%d MiB, dir='%s'\n",
+                    mode_str, ram_mb, nvme_mb, params_base.oasiskv_cache_dir.c_str());
+            prompt_cache = std::make_unique<server_prompt_cache>(
+                    ram_mb, n_ctx, mode, params_base.oasiskv_cache_dir, nvme_mb);
+        } else if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
@@ -1702,8 +1738,8 @@ private:
         metrics.init();
 
         if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
+            if (!prompt_cache) {
+                SRV_WRN("%s", "--cache-idle-slots requires prompt cache (--cache-ram or --oasiskv-cache-mode), disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
                 if (params_base.kv_unified) {

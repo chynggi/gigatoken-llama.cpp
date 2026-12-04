@@ -38,9 +38,10 @@ public:
                      bool   rs_replay,
                      bool   offload,
                      bool   unified,
-                            /* layer filters */
+                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+    const llama_oasiskv_params & oasiskv = {});
 
     ~llama_memory_hybrid() = default;
 
@@ -58,6 +59,7 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool is_oasiskv_active() const override;
 
     void clear(bool data) override;
 

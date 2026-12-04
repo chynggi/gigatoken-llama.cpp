@@ -138,4 +138,29 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
   url = {https://github.com/marcelroed/gigatoken},
   year = {2026},
 }
+
+@misc{zellige2026basinkv,
+  author = {{Zellige}},
+  title = {{BasinKV}: Bounded-{VRAM} Long-Context Serving in {SGLang}, {llama.cpp}, and {vLLM}},
+  url = {https://github.com/zellige-ai/basinkv},
+  note = {Technical paper: https://zellige.ai/research/basinkv},
+  year = {2026},
+}
+
+@article{xiao2026oasiskv,
+  author = {Can Xiao and Sukmin Cho and J. We and Z. Niu and J. Cheng and Y. Zhao and Y. Kwon and Y. Xiong and R. Ma and J. Liu},
+  title = {{OasisKV}: Scaling In-Decode {KV} Cache Beyond {HBM} with Lookahead Sparse Prefetching},
+  journal = {arXiv preprint arXiv:2608.08097},
+  url = {https://arxiv.org/abs/2608.08097},
+  year = {2026},
+}
+
+@inproceedings{tang2024quest,
+  author = {Jiaming Tang and Yilong Zhao and Kan Zhu and Guangxuan Xiao and Baris Kasikci and Song Han},
+  title = {{Quest}: Query-Aware Sparsity for Efficient Long-Context {LLM} Inference},
+  booktitle = {Proceedings of the 41st International Conference on Machine Learning (ICML)},
+  series = {Proceedings of Machine Learning Research},
+  volume = {235},
+  year = {2024},
+}
 ```

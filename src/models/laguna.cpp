@@ -258,15 +258,14 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
             }
             cb(cur, "attn_gated", il);
 
+            // Keep all rows when the final hidden state is needed.
+            if (il == n_layer - 1 && inp_out_ids && !extract_final_inp) {
+                cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
+                inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+            }
+
             cur = build_lora_mm(model.layers[il].wo, cur);
             cb(cur, "attn_o_proj", il);
-        }
-
-        // narrowing to the output rows early saves work in the last block, but the
-        // final-layer extraction needs the full-width hidden state -- defer it there
-        if (il == n_layer - 1 && inp_out_ids && !extract_final_inp) {
-            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);

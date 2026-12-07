@@ -80,6 +80,10 @@ class UiStore {
 	collapsedSidebarSections = loadCollapsedSidebarSections();
 	/** Set when a flow outside the chat wants the composer focused once it can take it. */
 	composerFocusRequested = $state(false);
+
+	/** Conversation the archive dialog asks about, `null` while closed. */
+	conversationArchiveId = $state<string | null>(null);
+
 	/** Conversation the delete dialog asks about, `null` while closed. */
 	conversationDeleteId = $state<string | null>(null);
 
@@ -122,15 +126,23 @@ class UiStore {
 
 	settingsDialogOpen = $state(false);
 	settingsSection = $state<string | undefined>(undefined);
+	settingsKey = $state<string | undefined>(undefined);
 	/** Section ids in the order the user dragged them into, kept across reloads. */
 	sidebarSectionOrder = $state<string[]>(loadSidebarSectionOrder());
 	/** Expanded desktop sidebar width in px; null keeps the stylesheet default. */
 	sidebarWidth = $state<number | null>(this.loadSidebarWidth());
 	#isSidebarExpanded = $state(this.loadSidebarExpanded());
 
-	/** Whether Discover is turned on; every Discover entry point hides without it. */
+	/**
+	 * Whether Discover is available: the Hugging Face Hub API finds the models on the Hub, and the
+	 * models manager is where they are downloaded and loaded. Every Discover entry point hides
+	 * without both.
+	 */
 	get isDiscoverEnabled(): boolean {
-		return Boolean(settingsStore.getConfig(SETTINGS_KEYS.ENABLE_DISCOVER_MODELS));
+		return (
+			Boolean(settingsStore.getConfig(SETTINGS_KEYS.USE_HUGGING_FACE_HUB)) &&
+			this.isModelsManagerShown
+		);
 	}
 
 	/** Whether the model details drawer is open. */
@@ -209,6 +221,11 @@ class UiStore {
 		return !this.collapsedSidebarSections.has(id);
 	}
 
+	/** Ask to file a conversation away, from any of its menus. */
+	openConversationArchive(conversationId: string): void {
+		this.conversationArchiveId = conversationId;
+	}
+
 	/** Ask to delete a conversation, from any of its menus. */
 	openConversationDelete(conversationId: string): void {
 		this.conversationDeleteId = conversationId;
@@ -259,8 +276,9 @@ class UiStore {
 		void goto(resolve(ROUTES.MODELS));
 	}
 
-	openSettings(section?: string): void {
+	openSettings(section?: string, key?: string): void {
 		this.settingsSection = section;
+		this.settingsKey = key;
 		this.settingsDialogOpen = true;
 	}
 

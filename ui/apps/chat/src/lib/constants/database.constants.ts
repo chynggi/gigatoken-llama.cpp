@@ -5,11 +5,7 @@
  * naming changes.
  */
 
-import { STORAGE_APP_NAME } from './storage.constants';
 import { FORK_STORES } from '#lib/fork/db/fork-stores.ts';
-
-/** IndexedDB database name */
-export const DB_NAME = STORAGE_APP_NAME;
 
 /** IndexedDB store / table names */
 export const IDXDB_TABLES = {

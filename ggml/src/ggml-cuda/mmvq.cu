@@ -898,8 +898,26 @@ static __global__ void mul_mat_vec_q(
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
                     vx, &y[j*stride_col_y + kby], kbx_offset[i] + kbx, kqs);
-                if constexpr (has_fusion) {
+                if constexpr (has_fusion && !small_k) {
                     if (use_gate) {
+                        tmp_gate[j][i] += vec_dot_q_cuda(
+                            vgate, &y[j*stride_col_y + kby], kbx_offset[i] + kbx, kqs);
+                    }
+                }
+            }
+        }
+    }
+
+    // With several rows per block (small_k), it is faster to read the gate weights in a separate loop
+    if constexpr (has_fusion && small_k) {
+        if (use_gate) {
+            for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+                const int kby = kbx * (qk/QK8_1);
+                const int kqs = vdr * (tid % (qi/vdr));
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                    for (int i = 0; i < rows_per_cuda_block; ++i) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
                             vgate, &y[j*stride_col_y + kby], kbx_offset[i] + kbx, kqs);
                     }

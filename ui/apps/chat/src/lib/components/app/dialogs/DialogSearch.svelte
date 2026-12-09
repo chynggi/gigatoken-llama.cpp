@@ -27,14 +27,13 @@
 		ICON_CLASS_DEFAULT,
 		ICON_CLASS_SM,
 		ICON_CLASS_XS,
-		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		settingsChatSections,
 		settingsSearchSections,
 		SIDEBAR_ACTIONS_ITEMS
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, SidebarAction } from '#lib/enums/index.ts';
+	import { KeyboardKey, SidebarAction, ToolSource } from '#lib/enums/index.ts';
 	import { useDebouncedSearch } from '#lib/hooks/use-debounced-search.svelte.ts';
 	import {
 		type ConversationContentMatch,
@@ -42,13 +41,13 @@
 		HuggingFaceService
 	} from '#lib/services/index.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		conversationsStore,
 		deviceStore,
 		modelsDiscoverStore,
 		serverStore,
-		settingsStore,
+		toolsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
 	import type { DatabaseConversation } from '#lib/types/database.js';
@@ -382,11 +381,11 @@
 			settingsSearchSections({
 				apiKeyRequired: serverStore.asksForApiKey !== false,
 				mcpServersShown: settingsChatSections(
-					agenticMode.enabled,
-					Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]),
+					agentMode.fromServer,
+					toolsStore.isSourceEnabled(ToolSource.MCP),
 					false
 				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
-				serverRunsAgents: agenticMode.enabled
+				serverOffersTools: agentMode.fromServer
 			}),
 			query,
 			deviceStore.isMobile

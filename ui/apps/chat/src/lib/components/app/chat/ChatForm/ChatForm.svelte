@@ -13,13 +13,11 @@
 		ChatFormCurrentWorkingDirectory,
 		ChatFormInput,
 		ChatFormInputFileInputInvisible,
-		ChatFormMcpResourcesList,
 		ChatFormPermissionMode,
 		ChatFormPickers,
 		ChatFormSystemMessageAttachment,
 		ChatFormSystemMessageChip,
 		ChatFormToolsPopover,
-		DialogMcpResourcesBrowser,
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
 	import {
@@ -32,37 +30,33 @@
 		CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES,
 		CLIPBOARD_CONTENT_QUOTE_PREFIX,
 		ICON_CLASS_DEFAULT,
-		INITIAL_FILE_SIZE,
 		OPEN_OVERLAY_SELECTOR,
-		PROMPT_CONTENT_SEPARATOR,
 		SETTING_CONFIG_DEFAULT,
 		SETTINGS_KEYS,
 		SYSTEM_MESSAGE_PLACEHOLDER,
 		VOICE_EDITOR_SELECTOR
 	} from '#lib/constants/index.ts';
 	import {
-		ContentPartType,
 		FileExtensionText,
 		KeyboardKey,
 		MessageRole,
 		MimeTypeText,
-		SpecialFileType,
-		ToolSource
+		SpecialFileType
 	} from '#lib/enums/index.ts';
+	import { type ComposerHandle, extensions } from '#lib/extensions/index.ts';
 	import { useChatFormExpansion } from '#lib/hooks/use-chat-form-expansion.svelte.ts';
 	import { useChatFormPickers } from '#lib/hooks/use-chat-form-pickers.svelte.ts';
 	import {
 		useChatFormVoice,
 		type VoiceRecorderLike
 	} from '#lib/hooks/use-chat-form-voice.svelte.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		backgroundTasksStore,
 		chatStore,
 		contextStatsStore,
 		conversationsStore,
 		deviceStore,
-		mcpStore,
 		modelsStore,
 		serverStore,
 		settingsStore,
@@ -70,13 +64,7 @@
 		uiStore,
 		voiceTranscriptsStore
 	} from '#lib/stores/index.ts';
-	import type {
-		FileMentionEntry,
-		GetPromptResult,
-		MCPPromptInfo,
-		MCPResourceInfo,
-		PromptMessage
-	} from '#lib/types/index.ts';
+	import type { FileMentionEntry } from '#lib/types/index.ts';
 	import {
 		buildMentionInsertion,
 		findMentionToken,
@@ -115,6 +103,8 @@
 		onStop?: () => void;
 		onSubmit?: () => void;
 		onSystemPromptClick?: (draft: { message: string; files: ChatUploadedFile[] }) => void;
+		/** Leaves system message mode from the mouse: the close button in the corner. */
+		onSystemModeExit?: () => void;
 		onUploadedFileRemove?: (fileId: string) => void;
 		onUploadedFilesChange?: (files: ChatUploadedFile[]) => void;
 		onValueChange?: (value: string) => void;
@@ -133,6 +123,7 @@
 		onFilesAdd,
 		onStop,
 		onSubmit,
+		onSystemModeExit,
 		onSystemPromptClick,
 		onUploadedFileRemove,
 		onUploadedFilesChange,
@@ -152,11 +143,11 @@
 	let chatFormActionsRef: ChatFormActions | undefined = $state(undefined);
 	// under the form, with the context gauge, at all times
 	let modelSelectorRef: ModelsSelector | undefined = $state(undefined);
-	// without the agent features there is no row of agent controls under the form, so the model and
-	// its context sit in the form, before the microphone and send
+	// on a llama-server without --agent there is no row of agent controls under the form, so the
+	// model and its context sit in the form, before the microphone and send
 	// a phone keeps the model in the form whatever the mode: the row under it is too narrow for it,
 	// and the gauge has its own key in the screen's corner
-	let agentRowHidden = $derived(!agenticMode.enabled);
+	let agentRowHidden = $derived(!agentMode.fromServer);
 	let modelControlsInForm = $derived(deviceStore.isMobile || agentRowHidden);
 
 	function openSelector() {
@@ -218,7 +209,7 @@
 		const inForm = agentRowHidden;
 
 		// until the server has said what it offers, the form takes its place without easing
-		if (!agenticMode.settled) {
+		if (!agentMode.settled) {
 			swappedFrom = null;
 
 			return;
@@ -270,6 +261,26 @@
 		showWorkingDirectory && (!deviceStore.isMobile || !conversationsStore.activeConversation)
 	);
 
+	// what extensions add to the form: slash commands, the pickers they open, and
+	// attachments that wait outside the form's files
+	let contributedCommands = $derived(extensions.contributions('composerCommands'));
+	let contributedPickers = $derived(extensions.contributions('composerPickers'));
+	let contributedAttachments = $derived(extensions.contributions('composerAttachments'));
+
+	const composer: ComposerHandle = {
+		addUploadedFile(file) {
+			uploadedFiles = [...uploadedFiles, file];
+			onUploadedFilesChange?.(uploadedFiles);
+		},
+		closePicker: () => pickers.closePicker(),
+		focusInput: () => inputRef?.focus(),
+		openPicker: (id, query) => pickers.openPicker(id, query),
+		updateUploadedFile(id, update) {
+			uploadedFiles = uploadedFiles.map((f) => (f.id === id ? update(f) : f));
+			onUploadedFilesChange?.(uploadedFiles);
+		}
+	};
+
 	const pickers = useChatFormPickers({
 		canCompact: () => chatStore.canCompact(conversationsStore.activeMessages),
 		canEditSystemMessage: () => !!onSystemPromptClick && !systemMode,
@@ -278,23 +289,14 @@
 		editsCwdInline: () => !deviceStore.isMobile && !deviceStore.isTouch,
 		focusInput: refocusInput,
 		getCaretOffset: () => inputRef?.getCaretOffset(),
+		getComposer: () => composer,
+		getContributedCommands: () => contributedCommands,
 		getCwd: () => cwd,
 		getPickersRef: () => pickersRef,
 		getServerHome: () => toolsStore.serverHome ?? null,
 		getShowModelSelector: () => isModelSelectorShown,
 		getValue: () => value,
 		hasCwdTools: () => conversationsStore.preferences.hasEnabledCwdTools(),
-		// policy-aware, same rule as the agentic flow: MCP category on and at
-		// least one globally-enabled server whose group key is not disabled
-		hasPrompts: () => {
-			const prefs = conversationsStore.preferences;
-
-			if (!mcpStore.isFeatureEnabled || !prefs.isCategoryEnabled(ToolSource.MCP)) return false;
-
-			return mcpStore
-				.getServers()
-				.some((s) => s.enabled && prefs.isServerToolsEnabled(s.id) && s.url.trim());
-		},
 		onCompact: () => chatStore.compactConversation(),
 		onSystemMessage: () => onSystemPromptClick?.({ files: uploadedFiles, message: value }),
 		openModelSelector: openSelector,
@@ -343,12 +345,6 @@
 			await chatStore.recordCwdChange(newDir?.trim() || null);
 		}
 	}
-
-	// Resource Dialog State
-	let isResourceDialogOpen = $state(false);
-	let preSelectedResourceUri = $state<string | undefined>(undefined);
-
-	// MCP Servers Dialog State
 
 	let currentConfig = $derived(settingsStore.config);
 
@@ -412,7 +408,7 @@
 			!voice.isActive &&
 			!hasAttachments &&
 			!systemMessageAttachment &&
-			!mcpStore.resources.hasAttachments &&
+			!contributedAttachments.some((source) => source.hasPending()) &&
 			!value.includes('\n')
 	);
 	// starts as it will settle, so a phone never draws a frame of the single row
@@ -450,7 +446,7 @@
 	let isPickerOpen = $derived(
 		pickers.isCommandPickerOpen ||
 			pickers.isMentionPickerOpen ||
-			pickers.isPromptPickerOpen ||
+			pickers.openPickerId !== null ||
 			pickers.isWorkingDirectoryPickerOpen
 	);
 
@@ -674,72 +670,6 @@
 		}
 	}
 
-	function handlePromptLoadStart(
-		placeholderId: string,
-		promptInfo: MCPPromptInfo,
-		args?: Record<string, string>
-	) {
-		pickers.closePromptPicker();
-
-		const promptName = promptInfo.title || promptInfo.name;
-		const placeholder: ChatUploadedFile = {
-			file: new File([], 'loading'),
-			id: placeholderId,
-			isLoading: true,
-			mcpPrompt: {
-				arguments: args ? { ...args } : undefined,
-				promptName: promptInfo.name,
-				serverName: promptInfo.serverName
-			},
-			name: promptName,
-			size: INITIAL_FILE_SIZE,
-			type: SpecialFileType.MCP_PROMPT
-		};
-
-		uploadedFiles = [...uploadedFiles, placeholder];
-		onUploadedFilesChange?.(uploadedFiles);
-		inputRef?.focus();
-	}
-
-	function handlePromptLoadComplete(placeholderId: string, result: GetPromptResult) {
-		const promptText = result.messages
-			?.map((msg: PromptMessage) => {
-				if (typeof msg.content === 'string') {
-					return msg.content;
-				}
-
-				if (msg.content.type === ContentPartType.TEXT) {
-					return msg.content.text;
-				}
-
-				return '';
-			})
-			.filter(Boolean)
-			.join(PROMPT_CONTENT_SEPARATOR);
-
-		uploadedFiles = uploadedFiles.map((f) =>
-			f.id === placeholderId
-				? {
-						...f,
-						file: new File([promptText], `${f.name}${FileExtensionText.TXT}`, {
-							type: MimeTypeText.PLAIN
-						}),
-						isLoading: false,
-						size: promptText.length,
-						textContent: promptText
-					}
-				: f
-		);
-		onUploadedFilesChange?.(uploadedFiles);
-	}
-
-	function handlePromptLoadError(placeholderId: string, error: string) {
-		uploadedFiles = uploadedFiles.map((f) =>
-			f.id === placeholderId ? { ...f, isLoading: false, loadError: error } : f
-		);
-		onUploadedFilesChange?.(uploadedFiles);
-	}
-
 	// Deferred so the closing popover's focus scope tears down first -
 	// bits-ui yanks a synchronous focus() back into the still-mounted popover.
 	function refocusInput() {
@@ -891,20 +821,19 @@
 			anchor={activePickerAnchor}
 			commandQuery={pickers.commandQuery}
 			commands={pickers.availableCommands}
+			{composer}
 			isCommandPickerOpen={pickers.isCommandPickerOpen}
 			isMentionPickerOpen={pickers.isMentionPickerOpen}
-			isPromptPickerOpen={pickers.isPromptPickerOpen}
 			mentionQuery={pickers.mentionQuery}
 			onCommandPickerClose={pickers.handleCommandPickerClose}
 			onCommandSelect={pickers.handleCommandSelect}
 			onMentionOpened={() => inputRef?.focus()}
 			onMentionPickerClose={pickers.handleMentionPickerClose}
 			onMentionSelect={handleMentionSelect}
-			onPromptLoadComplete={handlePromptLoadComplete}
-			onPromptLoadError={handlePromptLoadError}
-			onPromptLoadStart={handlePromptLoadStart}
-			onPromptPickerClose={pickers.handlePromptPickerClose}
-			promptSearchQuery={pickers.promptSearchQuery}
+			onPickerClose={pickers.handlePickerClose}
+			openPickerId={pickers.openPickerId}
+			pickerQuery={pickers.pickerQuery}
+			pickers={contributedPickers}
 			scopePath={pickers.mentionScopePath}
 		/>
 	</div>
@@ -1019,15 +948,9 @@
 					placeholder={voicePlaceholder ?? placeholder}
 				/>
 
-				{#if mcpStore.resources.hasAttachments}
-					<ChatFormMcpResourcesList
-						class="mb-3"
-						onResourceClick={(uri) => {
-							preSelectedResourceUri = uri;
-							isResourceDialogOpen = true;
-						}}
-					/>
-				{/if}
+				{#each contributedAttachments as source (source)}
+					<source.component class="mb-3" />
+				{/each}
 
 				<!-- its own box, so the phone sheet can hold it by the bottom edge while it moves -->
 				<div bind:this={actionsEl} class={isSingleRow ? 'contents' : 'relative mt-auto'}>
@@ -1059,13 +982,16 @@
 							{isSendWaiting}
 							isVoiceRefining={voice.isRefining}
 							micWarning={micUnavailableReason ?? micError}
+							onAddMenuOpen={() => (isToolsPanelOpen = false)}
 							onFileUpload={handleFileUpload}
 							onFilesSelect={handleFileSelect}
 							onMicClick={handleMicClick}
 							{onStop}
+							onSystemModeExit={systemMode ? onSystemModeExit : undefined}
 							onSystemPromptClick={() =>
 								onSystemPromptClick?.({ files: uploadedFiles, message: value })}
 							onToolsClick={() => (isToolsPanelOpen = true)}
+							onWorkingDirectoryChange={handleWorkingDirectoryChange}
 							onWorkingDirectoryClick={isWorkingDirectoryInAddMenu
 								? pickers.handleWorkingDirectoryOpen
 								: undefined}
@@ -1191,16 +1117,3 @@
 		</div>
 	{/if}
 </form>
-
-<DialogMcpResourcesBrowser
-	bind:open={isResourceDialogOpen}
-	onAttach={(resource: MCPResourceInfo) => {
-		mcpStore.attachResource(resource.uri);
-	}}
-	onOpenChange={(newOpen: boolean) => {
-		if (!newOpen) {
-			preSelectedResourceUri = undefined;
-		}
-	}}
-	preSelectedUri={preSelectedResourceUri}
-/>

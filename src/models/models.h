@@ -3247,18 +3247,33 @@ struct llama_model_qwen4exp : public llama_model_base {
                           float   kq_scale,
                             int   il);
 
+        // 3-tier sparse KV SSD self-attention (VRAM staging -> RAM L2 -> NVMe SSD)
+        ggml_tensor * build_attn_qsa_ssd(
+        llm_graph_input_attn_kv * inp,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                    ggml_tensor * top_k,
+                    ggml_tensor * score,
+                          float   kq_scale,
+                            int   il);
+
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         // if sel_rows is not null: the selected cells as K/V rows [n_rows, n_tokens] in *sel_rows, and their mask [n_rows, 1, 1, n_tokens]
+        // When top_k_out / score_out are non-null (used by --kv-ssd), returns them directly without building the dense mask.
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
-                            int   il);
+                            int   il,
+                   ggml_tensor ** top_k_out = nullptr,
+                   ggml_tensor ** score_out = nullptr);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

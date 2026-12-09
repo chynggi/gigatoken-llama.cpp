@@ -30,14 +30,18 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                     bool   kv_ssd,
+                 uint32_t   kv_ram_mib,
+             const char *   kv_ssd_dir) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr,
+        {}, kv_ssd, kv_ram_mib, kv_ssd_dir),
     mem_idx(filter_idx == nullptr ? nullptr : new llama_kv_cache_kpool(
         model, no_alloc, type_k, type_v, v_trans, offload, unified,
         kv_size, n_seq_max, n_swa, swa_type, filter_idx)) {}

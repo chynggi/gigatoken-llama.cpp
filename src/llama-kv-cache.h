@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-ssd-tier.h"
 #include "llama-memory.h"
 #include "ggml-oasiskv.h"
 
@@ -120,7 +121,11 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
         // OasisKV sparse GPU hot-slab + pinned host INT8 offload (default: disabled)
-        const llama_oasiskv_params & oasiskv = {});
+        const llama_oasiskv_params & oasiskv = {},
+        // 3-tier lossless sparse KV SSD cache (skips full VRAM K/V tensor allocation)
+                       bool   kv_ssd     = false,
+                   uint32_t   kv_ram_mib = 1024,
+               const char *   kv_ssd_dir = nullptr);
 
     ~llama_kv_cache();
 
@@ -169,6 +174,10 @@ public:
 
     ggml_type type_k() const;
     ggml_type type_v() const;
+
+    bool                is_kv_ssd() const { return kv_ssd_enabled; }
+    llama_kv_ssd_tier * get_ssd_tier() const { return ssd_tier.get(); }
+    int32_t             get_ssd_layer_idx(int32_t il) const { return map_layer_ids.at(il); }
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
@@ -505,6 +514,12 @@ private:
     bool oasis_truncate_slot(int32_t slot_id, int32_t new_seq_len);
     bool oasis_copy_slot(int32_t src_slot, int32_t dst_slot, int32_t max_copy_len);
 
+    ggml_type type_k_val     = GGML_TYPE_F16;
+    ggml_type type_v_val     = GGML_TYPE_F16;
+    bool      offload_kqv    = true;
+    bool      kv_ssd_enabled = false;
+    std::unique_ptr<llama_kv_ssd_tier> ssd_tier;
+
     size_t total_size() const;
 
     size_t size_k_bytes() const;
@@ -585,6 +600,10 @@ public:
 
     ggml_type type_k() const;
     ggml_type type_v() const;
+
+    bool                is_kv_ssd() const;
+    llama_kv_ssd_tier * get_ssd_tier() const;
+    int32_t             get_ssd_layer_idx(int32_t il) const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;

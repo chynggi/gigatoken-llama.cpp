@@ -81,13 +81,20 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer,
-      const llama_oasiskv_params & oasiskv) :
+      const llama_oasiskv_params & oasiskv,
+                     bool   kv_ssd,
+                 uint32_t   kv_ram_mib,
+             const char *   kv_ssd_dir) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
-    v_cells(*v_cells_impl) {
+    v_cells(*v_cells_impl),
+    type_k_val(type_k),
+    type_v_val(type_v),
+    offload_kqv(offload),
+    kv_ssd_enabled(kv_ssd) {
 
     // shared cells view the source cache's K/V tensors, so the cell count
     // follows the source allocation: a fitted target can be smaller than the
@@ -663,26 +670,30 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
-        if (!ctx) {
-            throw std::runtime_error("failed to create ggml context for kv cache");
-        }
-
-        const bool has_k = true;
-        const bool has_v = !is_mla;
-
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
-
-        has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
-        has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
-
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+        if (!kv_ssd_enabled) {
+            ggml_context * ctx = ctx_for_buft(buft);
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for kv cache");
+            }
+
+            const bool has_k = true;
+            const bool has_v = !is_mla;
+
+            k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+            v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+
+            has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+            has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+                v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            }
         }
 
         map_layer_ids[il] = layers.size();
@@ -719,6 +730,27 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (kv_ssd_enabled && !no_alloc && !layers.empty()) {
+        const uint32_t il0 = layers[0].il;
+        llama_kv_ssd_tier::params sp{};
+        sp.ssd_dir       = kv_ssd_dir ? kv_ssd_dir : "";
+        sp.ram_mib       = kv_ram_mib ? kv_ram_mib : 1024;
+        sp.n_layers      = (uint32_t) layers.size();
+        sp.kv_size       = kv_size;
+        sp.n_stream      = n_stream;
+        sp.cells_per_blk = hparams.indexer_kpool > 0 ? hparams.indexer_kpool : 4;
+        sp.type_k        = type_k;
+        sp.type_v        = type_v;
+        sp.n_embd_k_gqa  = hparams.n_embd_k_gqa(il0);
+        sp.n_embd_v_gqa  = hparams.n_embd_v_gqa(il0);
+
+        ssd_tier = std::make_unique<llama_kv_ssd_tier>();
+        std::string err;
+        if (!ssd_tier->init(sp, &err)) {
+            throw std::runtime_error("failed to initialize --kv-ssd tier: " + err);
+        }
     }
 
     {
@@ -984,11 +1016,13 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
             auto * cache = is_k ? layer.k : layer.v;
-            if (!n_rot || !cache) {
+            if (!n_rot || (!cache && !kv_ssd_enabled)) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            const auto buft = cache
+                ? ggml_backend_buffer_get_type(cache->buffer)
+                : (offload_kqv ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il)) : ggml_backend_cpu_buffer_type());
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -1037,6 +1071,9 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
+        }
+        if (ssd_tier) {
+            ssd_tier->clear();
         }
     }
 }
@@ -2068,7 +2105,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
-    if (oasis_enabled) {
+    if (oasis_enabled || kv_ssd_enabled) {
         return false;
     }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
@@ -2106,11 +2143,11 @@ bool llama_kv_cache::get_has_shift() const {
 }
 
 ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
+    return (!layers.empty() && layers[0].k) ? layers[0].k->type : type_k_val;
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return (!layers.empty() && layers[0].v) ? layers[0].v->type : type_v_val;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -3919,7 +3956,7 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k);
+        size_k_bytes += layer.k ? ggml_nbytes(layer.k) : 0;
     }
 
     return size_k_bytes;
@@ -4371,12 +4408,35 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
 
+    const uint32_t kv_size_s = cells.size();
+
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
-    for (const auto & layer : layers) {
+    for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const auto & layer = layers[ikv];
         const uint32_t il = layer.il;
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+
+        if (kv_ssd_enabled && ssd_tier) {
+            const int32_t k_type_i = (int32_t) type_k_val;
+            io.write(&k_type_i, sizeof(k_type_i));
+
+            const uint64_t k_size_row = ggml_row_size(type_k_val, n_embd_k_gqa);
+            io.write(&k_size_row, sizeof(k_size_row));
+
+            std::vector<uint8_t> buf;
+            for (const auto & range : cr.data) {
+                const size_t range_size = range.second - range.first;
+                buf.resize(range_size * k_size_row);
+                const uint32_t g0 = cr.strm * kv_size_s + range.first;
+                const uint32_t g1 = cr.strm * kv_size_s + range.second;
+                const bool ok = ssd_tier->read_cell_range(ikv, false, g0, g1, buf.data());
+                GGML_ASSERT(ok && "llama_kv_ssd_tier::read_cell_range(K) failed");
+                io.write(buf.data(), buf.size());
+            }
+            continue;
+        }
 
         auto * k = layer.k_stream[cr.strm];
 
@@ -4397,10 +4457,31 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 
     if (!v_trans) {
-        for (const auto & layer : layers) {
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const auto & layer = layers[ikv];
             const uint32_t il = layer.il;
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+
+            if (kv_ssd_enabled && ssd_tier) {
+                const int32_t v_type_i = (int32_t) type_v_val;
+                io.write(&v_type_i, sizeof(v_type_i));
+
+                const uint64_t v_size_row = ggml_row_size(type_v_val, n_embd_v_gqa);
+                io.write(&v_size_row, sizeof(v_size_row));
+
+                std::vector<uint8_t> buf;
+                for (const auto & range : cr.data) {
+                    const size_t range_size = range.second - range.first;
+                    buf.resize(range_size * v_size_row);
+                    const uint32_t g0 = cr.strm * kv_size_s + range.first;
+                    const uint32_t g1 = cr.strm * kv_size_s + range.second;
+                    const bool ok = ssd_tier->read_cell_range(ikv, true, g0, g1, buf.data());
+                    GGML_ASSERT(ok && "llama_kv_ssd_tier::read_cell_range(V) failed");
+                    io.write(buf.data(), buf.size());
+                }
+                continue;
+            }
 
             auto * v = layer.v_stream[cr.strm];
             if (!v) {
@@ -4816,11 +4897,43 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
+    const uint32_t kv_size_s = cells.size();
+
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
-    for (const auto & layer : layers) {
+    for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const auto & layer = layers[ikv];
         const uint32_t il = layer.il;
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+
+        if (kv_ssd_enabled && ssd_tier) {
+            int32_t k_type_i_ref;
+            io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+            const int32_t k_type_i = (int32_t) type_k_val;
+            if (k_type_i != k_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, k_type_i, k_type_i_ref, il);
+                return false;
+            }
+            uint64_t k_size_row_ref;
+            io.read(&k_size_row_ref, sizeof(k_size_row_ref));
+            const size_t k_size_row = ggml_row_size(type_k_val, n_embd_k_gqa);
+            if (k_size_row != k_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
+                return false;
+            }
+            std::vector<uint8_t> buf;
+            for (const auto & r : runs) {
+                const size_t n_bytes = (size_t) (r.to - r.from) * k_size_row;
+                buf.resize(n_bytes);
+                io.read(buf.data(), n_bytes);
+                const uint32_t g0 = strm * kv_size_s + r.from;
+                const uint32_t g1 = strm * kv_size_s + r.to;
+                if (!ssd_tier->write_cell_range(ikv, false, g0, g1, buf.data())) {
+                    return false;
+                }
+            }
+            continue;
+        }
 
         auto * k = layer.k_stream[strm];
 
@@ -4848,10 +4961,40 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     }
 
     if (!this->v_trans) {
-        for (const auto & layer : layers) {
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const auto & layer = layers[ikv];
             const uint32_t il = layer.il;
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+
+            if (kv_ssd_enabled && ssd_tier) {
+                int32_t v_type_i_ref;
+                io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+                const int32_t v_type_i = (int32_t) type_v_val;
+                if (v_type_i != v_type_i_ref) {
+                    LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
+                    return false;
+                }
+                uint64_t v_size_row_ref;
+                io.read(&v_size_row_ref, sizeof(v_size_row_ref));
+                const size_t v_size_row = ggml_row_size(type_v_val, n_embd_v_gqa);
+                if (v_size_row != v_size_row_ref) {
+                    LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
+                    return false;
+                }
+                std::vector<uint8_t> buf;
+                for (const auto & r : runs) {
+                    const size_t n_bytes = (size_t) (r.to - r.from) * v_size_row;
+                    buf.resize(n_bytes);
+                    io.read(buf.data(), n_bytes);
+                    const uint32_t g0 = strm * kv_size_s + r.from;
+                    const uint32_t g1 = strm * kv_size_s + r.to;
+                    if (!ssd_tier->write_cell_range(ikv, true, g0, g1, buf.data())) {
+                        return false;
+                    }
+                }
+                continue;
+            }
 
             auto * v = layer.v_stream[strm];
             if (!v) {
@@ -4982,6 +5125,24 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     const uint32_t cell_count = sinfo.size();
 
     const bool is_contiguous = sinfo.is_contiguous();
+
+    if (kv_ssd_enabled && ssd_tier) {
+        const uint32_t kv_size_s = cells.size();
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            if (is_contiguous) {
+                const uint32_t g0 = strm * kv_size_s + sinfo.head();
+                ssd_tier->write_cell_range(ikv, false, g0, g0 + cell_count, nullptr);
+                ssd_tier->write_cell_range(ikv, true,  g0, g0 + cell_count, nullptr);
+            } else {
+                for (uint32_t i = 0; i < cell_count; ++i) {
+                    const uint32_t g0 = strm * kv_size_s + sinfo.idxs[0][i];
+                    ssd_tier->write_cell_range(ikv, false, g0, g0 + 1, nullptr);
+                    ssd_tier->write_cell_range(ikv, true,  g0, g0 + 1, nullptr);
+                }
+            }
+        }
+        return;
+    }
 
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
@@ -5141,6 +5302,18 @@ ggml_type llama_kv_cache_context::type_k() const {
 
 ggml_type llama_kv_cache_context::type_v() const {
     return kv->type_v();
+}
+
+bool llama_kv_cache_context::is_kv_ssd() const {
+    return kv->is_kv_ssd();
+}
+
+llama_kv_ssd_tier * llama_kv_cache_context::get_ssd_tier() const {
+    return kv->get_ssd_tier();
+}
+
+int32_t llama_kv_cache_context::get_ssd_layer_idx(int32_t il) const {
+    return kv->get_ssd_layer_idx(il);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {

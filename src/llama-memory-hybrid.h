@@ -41,7 +41,10 @@ public:
                              /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
-    const llama_oasiskv_params & oasiskv = {});
+    const llama_oasiskv_params & oasiskv = {},
+                     bool   kv_ssd      = false,
+                 uint32_t   kv_ram_mib  = 1024,
+             const char *   kv_ssd_dir  = nullptr);
 
     ~llama_memory_hybrid() = default;
 

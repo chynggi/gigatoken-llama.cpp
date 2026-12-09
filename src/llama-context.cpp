@@ -413,6 +413,20 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+    cparams.kv_ssd     = params.kv_ssd;
+    cparams.kv_ram_mib = params.kv_ram_mib ? params.kv_ram_mib : 1024;
+    cparams.kv_ssd_dir = params.kv_ssd_dir;
+
+    if (cparams.kv_ssd && (model.arch != LLM_ARCH_QWEN4EXP || hparams.indexer_kpool == 0)) {
+        LLAMA_LOG_WARN("%s: --kv-ssd is currently only supported for sparse qwen4exp models; disabling\n", __func__);
+        cparams.kv_ssd = false;
+    }
+
+    if (cparams.kv_ssd && !cparams.kv_unified && cparams.n_seq_max > 1) {
+        LLAMA_LOG_WARN("%s: --kv-ssd uses a unified KV cache for multi-slot sequences, enabling kv_unified\n", __func__);
+        cparams.kv_unified = true;
+    }
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -4727,6 +4741,8 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.kv_ssd_dir                  =*/ nullptr,
+        /*.kv_ram_mib                  =*/ 1024,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -4735,6 +4751,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.kv_ssd                      =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.expert_heat_decay           =*/ 0.999f,

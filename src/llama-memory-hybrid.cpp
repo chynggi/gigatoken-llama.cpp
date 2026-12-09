@@ -31,7 +31,10 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const llama_oasiskv_params & oasiskv) :
+    const llama_oasiskv_params & oasiskv,
+                     bool   kv_ssd,
+                 uint32_t   kv_ram_mib,
+             const char *   kv_ssd_dir) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -54,7 +57,10 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         "",
         false,
-        oasiskv
+        oasiskv,
+        kv_ssd,
+        kv_ram_mib,
+        kv_ssd_dir
     )),
     mem_recr(new llama_memory_recurrent(
         model,

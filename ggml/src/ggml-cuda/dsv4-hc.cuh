@@ -12,3 +12,6 @@ void ggml_cuda_op_rms_norm_mul_dsv4_hc_post(ggml_backend_cuda_context & ctx,
         const ggml_tensor * rms_norm, const ggml_tensor * mul, ggml_tensor * hc_post);
 void ggml_cuda_op_hy_v4_hc_gate(ggml_backend_cuda_context & ctx,
         const ggml_tensor * mul, const ggml_tensor * add, const ggml_tensor * scale1, ggml_tensor * dst);
+// fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
+void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
+        const ggml_tensor * base, ggml_tensor * dst);

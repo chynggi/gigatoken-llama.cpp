@@ -206,9 +206,9 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 template <typename T>
 static __global__ void __launch_bounds__(256)
     concat_non_cont_dim0_src1_t(
-        const char * GGML_CUDA_RESTRICT src0,
-        const char * GGML_CUDA_RESTRICT src1,
-              char * GGML_CUDA_RESTRICT dst,
+        const char * src0_ptr,
+        const char * src1_ptr,
+              char * dst_ptr,
            int64_t   ne00,
            int64_t   ne1,
            int64_t   ne2,
@@ -222,6 +222,10 @@ static __global__ void __launch_bounds__(256)
           uint64_t   nb1,
           uint64_t   nb2,
           uint64_t   nb3) {
+    const char * GGML_CUDA_RESTRICT src0 = src0_ptr;
+    const char * GGML_CUDA_RESTRICT src1 = src1_ptr;
+          char * GGML_CUDA_RESTRICT dst  = dst_ptr;
+
     __shared__ T tile[32][33];
 
     const int64_t i23 = blockIdx.z;

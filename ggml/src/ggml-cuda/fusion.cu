@@ -1234,7 +1234,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * base    = add->src[0] == mul ? add->src[1] : add->src[0];
 
         const bool chain_ok =
-            (add->src[0] == mul || add->src[1] == mul) &&
+            (add->src[0] == mul || add->src[1] == mul) && base != mul && // the fused kernel does not write the MUL output
             sigmoid->src[0] == add && ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
             scale1->src[0] == sigmoid &&
             (dst == scale1 || dst->src[0] == scale1);

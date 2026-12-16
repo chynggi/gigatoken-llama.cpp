@@ -12,7 +12,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     hparams.llm_ffn_op = LLM_FFN_SILU;
     std::string hidden_act;
     if (ml.get_key(LLM_KV_HIDDEN_ACT, hidden_act, false)) {
-        if (hidden_act == "gelu" || hidden_act == "gelu_pytorch_tanh") {
+        if (hidden_act == "gelu") {
+            hparams.llm_ffn_op = LLM_FFN_GELU_ERF;
+        } else if (hidden_act == "gelu_pytorch_tanh") {
             hparams.llm_ffn_op = LLM_FFN_GELU;
         } else if (hidden_act == "swigluoai") {
             hparams.llm_ffn_op = LLM_FFN_SWIGLU_OAI_MOE;
@@ -69,7 +71,15 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     }
 
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
-        throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
+        throw std::runtime_error("DFlash requires 'target_layers' in GGUF metadata");
+    }
+    if (target_layer_ids.empty()) {
+        throw std::runtime_error("DFlash 'target_layers' is empty");
+    }
+    for (const auto & id : target_layer_ids) {
+        if (id < 0) {
+            throw std::runtime_error(format("DFlash 'target_layers' has a negative entry %d", id));
+        }
     }
 
     // per-tap width of the target features, as for EAGLE3: n_embd by default, n_streams*n_embd for a hyper-connection target
@@ -79,7 +89,12 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error("DFlash 'target_hidden_size' must be positive");
     }
 
-    hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * n_embd_tgt;
+    // the cast below must not wrap
+    const uint64_t n_embd_inp_enc = (uint64_t) target_layer_ids.size() * n_embd_tgt;
+    if (n_embd_inp_enc == 0 || n_embd_inp_enc > UINT32_MAX) {
+        throw std::runtime_error("DFlash encoder input width is out of range");
+    }
+    hparams.n_embd_inp_enc_impl = (uint32_t) n_embd_inp_enc;
 
     std::string layers;
     const char * sep = "";
@@ -138,6 +153,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
+    fc_norm         = create_tensor(tn(LLM_TENSOR_FC_NORM,         "weight"), { n_embd, (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED); // optional per-target-layer norm (before fc)
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
 
@@ -234,8 +250,19 @@ void llama_model_dflash::load_tensors_layers_base() {
         layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
 
-        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
-        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
+        // optional attention biases (e.g. gpt-oss drafters with attention_bias = true)
+        layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "bias", i), { n_embd_head_k * n_head }, TENSOR_NOT_REQUIRED);
+        layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K,   "bias", i), { n_embd_k_gqa }, TENSOR_NOT_REQUIRED);
+        if (layer.wv) {
+            layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V,   "bias", i), { n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
+        }
+        layer.wo_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i), { n_embd }, TENSOR_NOT_REQUIRED);
+
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, TENSOR_NOT_REQUIRED);
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, TENSOR_NOT_REQUIRED);
+
+        // optional head-wise sigmoid gate on the attention output (e.g. Spark DSpark)
+        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), { n_embd, n_head }, TENSOR_NOT_REQUIRED);
 
         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
         layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,  "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
@@ -330,6 +357,10 @@ llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_gr
         cur = ggml_mul(ctx0, cur, model.output_norm_enc_aux);
         cur = ggml_reshape_2d(ctx0, cur, n_embd_aux * n_aux, n_tokens);
         cb(cur, "enc_aux_norm_out", -1);
+    } else if (model.fc_norm) {
+        cur = ggml_reshape_3d(ctx0, cur, n_embd, model.target_layer_ids.size(), n_tokens);
+        cur = build_norm(cur, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
+        cur = ggml_reshape_2d(ctx0, cur, model.fc->ne[0], n_tokens);
     }
 
     cur = build_dflash_fc(*this, model, cur);
@@ -372,6 +403,11 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
 
     g.res->add_input(std::move(inp));
 
+    if (model.fc_norm) {
+        inp_target = ggml_reshape_3d(g.ctx0, inp_target, g.n_embd, model.target_layer_ids.size(), g.n_tokens);
+        inp_target = g.build_norm(inp_target, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
+        inp_target = ggml_reshape_2d(g.ctx0, inp_target, n_embd_inp, g.n_tokens);
+    }
     ggml_tensor * inp_g = build_dflash_fc(g, model, inp_target);
     return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
 }
@@ -508,11 +544,21 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
                     ggml_row_size(kv->type, n_embd_head), kv->nb[1],
                     ggml_row_size(kv->type, n_embd_kv_il));
         } else {
-            Kcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wk, inp_g), n_embd_head, n_head_kv_il, n_tokens);
-            Vcur = shared_kv ? Kcur : ggml_reshape_3d(ctx0, build_lora_mm(layer.wv, inp_g), n_embd_head, n_head_kv_il, n_tokens);
+            Kcur = build_lora_mm(layer.wk, inp_g);
+            if (layer.wk_b) {
+                Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+            }
+            Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, inp_g);
+            if (!shared_kv && layer.wv_b) {
+                Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+            }
+            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv_il, n_tokens);
+            Vcur = shared_kv ? Kcur : ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv_il, n_tokens);
         }
 
-        Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        if (layer.attn_k_norm) {
+            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        }
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
@@ -642,8 +688,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(gate, "attn_gate_proj", il);
         }
 
-        Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
-        Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        if (layer.attn_q_norm) {
+            Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+        }
+        if (layer.attn_k_norm) {
+            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        }
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
@@ -656,11 +706,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
         // cache-aware, non-causal attention. When the layer is gated, o_proj is deferred
         // until after the gate is applied.
-        ggml_tensor * const wo = gate ? nullptr : layer.wo;
+        ggml_tensor * const wo   = gate ? nullptr : layer.wo;
+        ggml_tensor * const wo_b = gate ? nullptr : layer.wo_b;
 
         ggml_tensor * cur = use_iswa
-            ? build_attn(inp_attn_iswa, wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
-            : build_attn(inp_attn,      wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
+            ? build_attn(inp_attn_iswa, wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
+            : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
 
         if (gate) {
             // per-head gate (g_proj -> n_head) broadcasts over head_dim; per-element
@@ -679,6 +730,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(cur, "attn_gated", il);
 
             cur = build_lora_mm(layer.wo, cur);
+            if (layer.wo_b) {
+                cur = ggml_add(ctx0, cur, layer.wo_b);
+            }
             cb(cur, "attn_o_proj", il);
         }
 

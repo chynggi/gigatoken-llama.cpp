@@ -2,6 +2,8 @@
 // Mirrors ggml-cpu/ops.cpp ggml_compute_forward_mhc_{route,merge} exactly (same math, same
 // 20 sinkhorn passes, same eps). Without these, 192 CPU<->GPU hops per token on CUDA builds.
 #include "mhc.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 
 #define MHC_ROUTE_BLOCK 256
 

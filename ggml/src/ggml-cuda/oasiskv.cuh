@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml-oasiskv.h"
 
 // Non-owning CUDA buffer helper declared in ggml-cuda.cu

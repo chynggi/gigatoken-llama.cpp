@@ -69,6 +69,11 @@ llama_memory_context_ptr llama_memory_idx_iswa::init_batch(llama_batch_allocr & 
             continue;
         }
 
+        // the graph reserve is too small for this batch: the context runs a memory update, which reserves again, then retries
+        if (mem_idx && mem_idx->shared_update(ubatches)) {
+            break;
+        }
+
         auto sinfos_base = mem_attn->get_base()->prepare(ubatches);
         if (sinfos_base.empty()) {
             continue;

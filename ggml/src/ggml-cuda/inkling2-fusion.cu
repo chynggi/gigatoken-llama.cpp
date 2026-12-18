@@ -1,3 +1,5 @@
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "inkling2-fusion.cuh"
 #include "convert.cuh"
 #include "mmvf.cuh"
@@ -1126,8 +1128,8 @@ static bool inkling2_match_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_inkl
     const int           cc       = ggml_cuda_info().devices[device].cc;
     const int           ws       = ggml_cuda_info().devices[device].warp_size;
     const ggml_tensor * states_t = nodes[3];
-    const bool exact = ws == WARP_SIZE && n_st % 2 == 0 && ggml_cuda_should_use_mmvf(concat, repeat->type, cc, ws, n_q, false) &&
-                       ggml_cuda_should_use_mmvf(states_t, softmax->type, cc, ws, n_q, false) && n % 4 == 0 && n/4 > 512 &&
+    const bool exact = ws == WARP_SIZE && n_st % 2 == 0 && ggml_cuda_should_use_mmvf(concat, repeat->type, GGML_TYPE_F32, cc, ws, n_q, false) &&
+                       ggml_cuda_should_use_mmvf(states_t, softmax->type, GGML_TYPE_F32, cc, ws, n_q, false) && n % 4 == 0 && n/4 > 512 &&
                        n/4 <= INKLING2_MIX_EXACT_BLOCK && ggml_cuda_is_aligned(x, 16) && (uintptr_t) norm->data % 16 == 0 &&
                        ggml_cuda_is_aligned(p, 8) && ggml_cuda_is_aligned(q, 8) &&
                        INKLING2_MIX_EXACT_BLOCK % inkling2_mmvf_block_size(n, ws) == 0;
@@ -1200,7 +1202,7 @@ static void inkling2_mix(ggml_backend_cuda_context & ctx, const ggml_cuda_inklin
 // the unfused graph runs through mul_mat_vec_f
 static bool inkling2_ctrl_tokens_ok(const ggml_tensor * w, int64_t n_tok) {
     const int device = ggml_cuda_get_device();
-    return ggml_cuda_should_use_mmvf(w, GGML_TYPE_F32, ggml_cuda_info().devices[device].cc, ggml_cuda_info().devices[device].warp_size, n_tok, false);
+    return ggml_cuda_should_use_mmvf(w, GGML_TYPE_F32, GGML_TYPE_F32, ggml_cuda_info().devices[device].cc, ggml_cuda_info().devices[device].warp_size, n_tok, false);
 }
 
 // CTRL_DOWN gives the bits of the unfused ops: the two norms replicate rms_norm_f32 in its vectorized 1024 x 1 launch

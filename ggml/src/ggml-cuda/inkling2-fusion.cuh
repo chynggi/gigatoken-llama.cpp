@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Fusions of the glue op chains of Inkling 2 (inkling2, inkling2_loop). The looped model runs these small chains
 // 48 times per token, so at batch size 1 the launches, not the memory traffic, dominate them.

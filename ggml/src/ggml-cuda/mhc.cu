@@ -1,6 +1,7 @@
 // CUDA kernels for the SenseNova-Loop mHC router (GGML_OP_MHC_ROUTE / GGML_OP_MHC_MERGE).
 // Mirrors ggml-cpu/ops.cpp ggml_compute_forward_mhc_{route,merge} exactly (same math, same
 // 20 sinkhorn passes, same eps). Without these, 192 CPU<->GPU hops per token on CUDA builds.
+#include "common-reduce.cuh"
 #include "mhc.cuh"
 
 #define MHC_ROUTE_BLOCK 256

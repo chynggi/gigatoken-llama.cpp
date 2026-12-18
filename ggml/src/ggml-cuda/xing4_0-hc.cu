@@ -1,4 +1,5 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
 #include "xing4_0-hc.cuh"
 
 

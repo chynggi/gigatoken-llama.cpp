@@ -116,6 +116,8 @@ public:
     bool next()  override;
     bool apply() override;
 
+    llama_memory_status get_status() const override;
+
     //
     // llama_memory_hybrid_idx_context specific API, see llama_kv_cache_kpool_context
     //

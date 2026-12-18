@@ -289,6 +289,62 @@ const llama_kv_cache_kpool::layout & llama_kv_cache_kpool::layout_update() {
     return res;
 }
 
+uint32_t llama_kv_cache_kpool::n_max() const {
+    const uint64_t n_pool_stream = cache->get_size() / get_kpool();
+    GGML_ASSERT(n_pool_stream * cache->get_n_seq_max() <= UINT32_MAX - 64);
+
+    return (uint32_t) (n_pool_stream * (shared ? cache->get_n_seq_max() : cache->get_n_stream()));
+}
+
+bool llama_kv_cache_kpool::shared_update(const std::vector<llama_ubatch> & ubatches) {
+    // only a unified cache shares cells between sequences
+    if (get_kpool() == 0 || shared || cache->get_n_stream() != 1) {
+        return false;
+    }
+
+    const auto & cells = cache->get_cells(0);
+
+    std::array<uint32_t, LLAMA_MAX_SEQ> n_cells;
+    uint64_t n_cells_all = 0;
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        n_cells[s] = (uint32_t) cells.seq_pos_get(s).size();
+        n_cells_all += n_cells[s];
+    }
+
+    bool any_shared = n_cells_all > cells.get_used();
+    for (const auto & ubatch : ubatches) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                n_cells[ubatch.seq_id[i][k]]++;
+            }
+            any_shared = any_shared || ubatch.n_seq_id[i] > 1;
+        }
+    }
+
+    // without shared cells the pools cannot pass the bound, a batch that does not fit fails in prepare
+    if (!any_shared) {
+        return false;
+    }
+
+    uint64_t n_pool = 0;
+    for (const uint32_t n : n_cells) {
+        n_pool += n / get_kpool();
+    }
+
+    if (n_pool <= n_max()) {
+        return false;
+    }
+
+    const uint32_t n_pool_max = n_max();
+
+    shared             = true;
+    reserve_stale_flag = true;
+
+    LLAMA_LOG_INFO("%s: sequences share cells, the graph reserve grows from %u to %u pools\n", __func__, n_pool_max, n_max());
+
+    return true;
+}
+
 //
 // llama_kv_cache_kpool_context
 //
@@ -304,10 +360,7 @@ llama_kv_cache_kpool_context::llama_kv_cache_kpool_context(llama_kv_cache_kpool 
     if (mem && kpool_track()) {
         mem->layout_update();
         auto st = kpool_build_sizes();
-        const auto * idx = mem->get_cache();
-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
-        GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
-        st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
+        st.n_pool_real = std::max(st.n_pool_real, mem->n_max());
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
@@ -322,7 +375,8 @@ llama_kv_cache_kpool_context::llama_kv_cache_kpool_context(
                         bool   optimize) :
     mem(mem),
     // update() applies a pending cross-stream seq_cp, else the copy keeps stale indexer keys
-    ctx_idx(mem ? mem->get_cache()->init_update(lctx, optimize) : nullptr) {}
+    ctx_idx(mem ? mem->get_cache()->init_update(lctx, optimize) : nullptr),
+    reserve_stale(mem ? mem->reserve_stale() : false) {}
 
 llama_kv_cache_kpool_context::llama_kv_cache_kpool_context(
         llama_kv_cache_kpool * mem,
@@ -362,6 +416,10 @@ bool llama_kv_cache_kpool_context::apply(bool res) {
 
     res = res & ctx_idx->apply();
 
+    if (reserve_stale) {
+        mem->reserve_done();
+    }
+
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
     if (res && kpool_track()) {
         mem->layout_update();
@@ -376,7 +434,14 @@ bool llama_kv_cache_kpool_context::apply(bool res) {
 }
 
 llama_memory_status llama_kv_cache_kpool_context::get_status() const {
-    return ctx_idx ? ctx_idx->get_status() : LLAMA_MEMORY_STATUS_SUCCESS;
+    const llama_memory_status res = ctx_idx ? ctx_idx->get_status() : LLAMA_MEMORY_STATUS_SUCCESS;
+
+    // a new pool bound is an update: the context reserves its worst-case graph again after it
+    if (res == LLAMA_MEMORY_STATUS_NO_UPDATE && reserve_stale) {
+        return LLAMA_MEMORY_STATUS_SUCCESS;
+    }
+
+    return res;
 }
 
 bool llama_kv_cache_kpool_context::kpool_track() const {
@@ -538,7 +603,7 @@ void llama_kv_cache_kpool_context::kpool_build_state(const llama_ubatch & ubatch
 
     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
-    const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
+    const uint32_t n_pool_max = mem->n_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
 }
